@@ -1269,6 +1269,7 @@ version-with-extra|--version --setup|no|--version must be used by itself
 help-with-extra|--help --setup|no|--help must be used by itself
 invalid-check-server-url|--check-server http://example.com|no|use https://
 invalid-check-adapter-url|--check-adapter http://example.com|no|use https://
+check-code-refuses-a-code-on-argv|--check-code|yes|world-readable
 '
 
 run_cli_rejection_case() { # run_cli_rejection_case <table-row>
@@ -1414,6 +1415,21 @@ emit-reject-files-user-override|CONDUCK_TOKEN=@TOKEN@ CONDUCK_FILES_PASS=fs-pass
 emit-reject-files-url-without-password|CONDUCK_TOKEN=@TOKEN@|--emit-code --url https://gw.example.test --files-url https://files.example.test|1|set CONDUCK_FILES_PASS=<password>
 emit-reject-password-without-files-url|CONDUCK_TOKEN=@TOKEN@ CONDUCK_FILES_PASS=fs-pass|--emit-code --url https://gw.example.test|1|no file server was named
 emit-reject-hostless-url|CONDUCK_TOKEN=@TOKEN@|--emit-code --url https:///v2|2|use https://
+emit-reject-underscore-host|CONDUCK_TOKEN=@TOKEN@|--emit-code --url https://my_host.example.test|2|letters, digits, dots and hyphens
+emit-reject-non-ascii-host|CONDUCK_TOKEN=@TOKEN@|--emit-code --url https://café.example.test|2|outside ASCII
+emit-reject-non-ascii-letter-in-path|CONDUCK_TOKEN=@TOKEN@|--emit-code --url https://gw.example.test/café|2|outside ASCII
+emit-reject-non-ascii-letter-in-files-path|CONDUCK_TOKEN=@TOKEN@ CONDUCK_FILES_PASS=fs-pass|--emit-code --url https://gw.example.test --files-url https://files.example.test/café|2|outside ASCII
+emit-reject-port-out-of-range|CONDUCK_TOKEN=@TOKEN@|--emit-code --url https://gw.example.test:99999|2|1-65535
+emit-reject-port-zero|CONDUCK_TOKEN=@TOKEN@|--emit-code --url https://gw.example.test:0|2|1-65535
+emit-reject-whitespace-in-url|CONDUCK_TOKEN=@TOKEN@|--emit-code --url @SPACE_URL@|2|whitespace or a control character
+emit-reject-zero-width-space-in-url-under-c-locale|CONDUCK_TOKEN=@TOKEN@ LC_ALL=C|--emit-code --url @ZWSP_URL@|2|whitespace or a control character
+emit-reject-zero-width-space-in-files-url-under-c-locale|CONDUCK_TOKEN=@TOKEN@ CONDUCK_FILES_PASS=fs-pass LC_ALL=C|--emit-code --url https://gw.example.test --files-url @ZWSP_FILES_URL@|2|whitespace or a control character
+emit-reject-raw-zone-id-on-ipv6-literal|CONDUCK_TOKEN=@TOKEN@|--emit-code --url http://[fe80::1%en0]:8080|2|bracketed IPv6 literal
+emit-reject-empty-zone-id-on-ipv6-literal|CONDUCK_TOKEN=@TOKEN@|--emit-code --url http://[fe80::1%25]:8080|2|bracketed IPv6 literal
+emit-reject-one-hextet-ipv6-literal|CONDUCK_TOKEN=@TOKEN@|--emit-code --url https://[fd00]|2|bracketed IPv6 literal
+emit-reject-underscore-files-host|CONDUCK_TOKEN=@TOKEN@ CONDUCK_FILES_PASS=fs-pass|--emit-code --url https://gw.example.test --files-url https://files_1.example.test|2|as the file server
+emit-reject-local-http-port-out-of-range|CONDUCK_TOKEN=@TOKEN@|--emit-code --url http://192.168.1.2:99999|2|1-65535
+emit-reject-double-v1-tail|CONDUCK_TOKEN=@TOKEN@|--emit-code --url https://gw.example.test/v1/v1|2|still ends in /v1
 '
 
 # The bytes a pipe-separated table cannot carry. A function, not an inline `case`:
@@ -1433,6 +1449,14 @@ emit_placeholder() { # emit_placeholder <word> -> the word with any placeholder 
     # terminal with the newline still on it, and a password split across a tab.
     @TOKEN_NL@) printf 'tok-first\ntok-second' ;;
     @PASS_TAB@) printf 'pass-first\tpass-second' ;;
+    # A space inside the address — the one shape a whitespace-split table row
+    # cannot carry. The app's URL parser percent-encodes it; the minter refuses it.
+    @SPACE_URL@) printf 'https://gw.example.test/a b' ;;
+    # ZERO WIDTH SPACE inside the address. Under LC_ALL=C the shell's own
+    # [[:space:][:cntrl:]] class does not see it, and the minter used to mint a
+    # code the validator then refused; the rule now lives in python on both sides.
+    @ZWSP_URL@)       python3 -c 'import sys; sys.stdout.write("https://gw.example.test/a" + chr(0x200B) + "b")' ;;
+    @ZWSP_FILES_URL@) python3 -c 'import sys; sys.stdout.write("https://files.example.test/a" + chr(0x200B) + "b")' ;;
     *)          printf '%s' "$1" ;;
   esac
 }
@@ -1636,6 +1660,106 @@ run_emit_keyless_case() {
   printf 'SUITE ✓ %s\n' "$name"
 }
 
+# A zone-scoped IPv6 literal (`[fe80::1%25en0]`, RFC 6874) mints and then
+# validates: the zone names an interface, not a different address — the app
+# strips it before it classifies the host, and so does url_is_local_host — and the
+# shape grammar the two commands share strips it before the profile grammar,
+# which knows no `%`, reads the literal. The code carries the address exactly as
+# typed. (The raw spelling `%en0` is a rejection row above.)
+run_emit_zone_literal_case() {
+  local name="emit-code-mints-a-zone-scoped-ipv6-literal" rc=0 got want code
+  emit_run "CONDUCK_TOKEN=$EMIT_TOKEN" -- --emit-code --url 'http://[fe80::1%25en0]:8080' --kind hermes || rc=$?
+  cat "$TMP/emit.out" "$TMP/emit.err" > "$TMP/doctor.out"
+  if [ "$rc" != "0" ]; then
+    fail_case "$name" "exit $rc, expected 0"; return
+  fi
+  emit_stdout_is_one_code "$name" || return
+  got=$(emit_decoded_payload)
+  want='{"gateway":{"auth":"bearer","kind":"hermes","token":"'$EMIT_TOKEN'","url":"http://[fe80::1%25en0]:8080"},"transport":"public","v":1}'
+  if [ "$got" != "$want" ]; then
+    fail_case "$name" "the zone id did not survive into the payload as typed:
+      got  $got
+      want $want"; return
+  fi
+  code=$(cat "$TMP/emit.out")
+  rc=0
+  check_code_run "$code" || rc=$?
+  cat "$TMP/cc.out" "$TMP/cc.err" >> "$TMP/doctor.out"
+  if [ "$rc" != "0" ] || ! grep -qF 'valid: meets the native-minting rules' "$TMP/cc.out"; then
+    fail_case "$name" "--check-code refused the zone-scoped code --emit-code just minted (exit $rc: $(head -n 1 "$TMP/cc.out"))"; return
+  fi
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# `bash -x` traces every assignment and command substitution to stderr — the one
+# channel a log captures — and the key crosses several inside --emit-code: the
+# assignment that reads CONDUCK_TOKEN, the environment build_pairing_payload_json
+# is handed, and the printf that prints the code. The command switches xtrace off
+# from the moment it reads the key until the code is printed, so a traced run
+# shows the dispatch and never the key, the password or the code — with the trace
+# proven present, so the assertion is not vacuous.
+run_emit_xtrace_silent_case() {
+  local name="emit-code-under-bash-x-never-traces-the-key" rc=0 code b64
+  [ -n "$EMIT_HOME" ] || { EMIT_HOME="$TMP/emit-home"; mkdir -p "$EMIT_HOME"; }
+  env -u XDG_CONFIG_HOME -u CONDUCK_FILES_USER HOME="$EMIT_HOME" TERM=dumb \
+      "CONDUCK_TOKEN=$EMIT_TOKEN" CONDUCK_FILES_PASS=fs-pass-never-printed \
+      bash -x "$SCRIPT" --emit-code --url "$EMIT_GW" --files-url "$EMIT_FS" \
+      > "$TMP/emit.out" 2>"$TMP/emit.err" </dev/null || rc=$?
+  cp "$TMP/emit.err" "$TMP/doctor.out"
+  if [ "$rc" != "0" ]; then
+    fail_case "$name" "exit $rc under bash -x, expected 0"; return
+  fi
+  emit_stdout_is_one_code "$name" || return
+  if ! grep -q '^+' "$TMP/emit.err"; then
+    fail_case "$name" "bash -x produced no trace at all, so nothing here proves the key stayed out of it"; return
+  fi
+  code=$(cat "$TMP/emit.out"); b64="${code#conduck-setup:v1:}"
+  if grep -qF -e "$EMIT_TOKEN" -e 'fs-pass-never-printed' -e "$b64" "$TMP/emit.err"; then
+    fail_case "$name" "bash -x traced the key, the file-server password or the code to stderr"; return
+  fi
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# A plain-http address in a code is a fact about how the KEY travels, and the
+# wizard's code screen says so beside the code. --emit-code is the third minter
+# and says the same on stderr — for the gateway address, for the file lane, and
+# not at all when both addresses are https.
+run_emit_plain_http_case() {
+  local name="emit-code-says-a-plain-http-address-is-unencrypted" rc=0
+  emit_run -- --emit-code --url 'http://192.168.1.10:11434' --keyless || rc=$?
+  cat "$TMP/emit.out" "$TMP/emit.err" > "$TMP/doctor.out"
+  if [ "$rc" != "0" ]; then
+    fail_case "$name" "plain-http gateway: exit $rc, expected 0"; return
+  fi
+  emit_stdout_is_one_code "$name" || return
+  if ! grep -qF 'The gateway address in this code is plain http:// — NOT ENCRYPTED' "$TMP/emit.err"; then
+    fail_case "$name" "a plain-http gateway address was minted without the NOT ENCRYPTED line"; return
+  fi
+  rc=0
+  emit_run CONDUCK_FILES_PASS=fs-pass -- --emit-code --url "$EMIT_GW" --keyless --files-url 'http://192.168.1.10:8081' || rc=$?
+  cat "$TMP/emit.out" "$TMP/emit.err" > "$TMP/doctor.out"
+  if [ "$rc" != "0" ]; then
+    fail_case "$name" "plain-http file lane: exit $rc, expected 0"; return
+  fi
+  emit_stdout_is_one_code "$name" || return
+  if ! grep -qF 'The file-lane address in this code is plain http:// — NOT ENCRYPTED' "$TMP/emit.err"; then
+    fail_case "$name" "a plain-http file-lane address was minted without the NOT ENCRYPTED line"; return
+  fi
+  rc=0
+  emit_run -- --emit-code --url "$EMIT_GW" --keyless || rc=$?
+  cat "$TMP/emit.out" "$TMP/emit.err" > "$TMP/doctor.out"
+  if [ "$rc" != "0" ]; then
+    fail_case "$name" "https gateway: exit $rc, expected 0"; return
+  fi
+  if grep -qF 'NOT ENCRYPTED' "$TMP/emit.err"; then
+    fail_case "$name" "an all-https code was announced as unencrypted"; return
+  fi
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
 # Nothing about this host changes. A profile written here would teach a later
 # --show-code about a gateway nobody set up on this machine, and the state
 # directory is created lazily, so "no new files at all" is the only form of this
@@ -1669,6 +1793,878 @@ run_emit_writes_nothing_case() {
   if [ "$before" != "$after" ]; then
     diff_out=$(diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") | tr '\n' ' ')
     fail_case "$name" "--emit-code touched the filesystem: $diff_out"; return
+  fi
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# ============================================================== --check-code ==
+#
+# The offline validator, driven END TO END through the assembled artifact: one
+# code on stdin, one verdict on stdout, the exit status as the answer. Every
+# fixture below is minted here from FAKE data — example hosts, private-range
+# literals, and a token that says what it is — and the token doubles as the leak
+# sentinel: a verdict that quoted any payload value would print it, and every row
+# asserts that nothing from the payload ever reaches either stream.
+#
+# What these cases hold, and each is a defect a native minter would ship around:
+#   * the FIRST stdout line is the contract — "valid: …", or exactly
+#     "invalid: <category>" — and a pass is one line, a refusal exactly two;
+#   * the category is the RIGHT one for the rule broken, row by row, because the
+#     category is what a gateway author's own test suite keys on;
+#   * stderr stays silent on a graded code, so a caller that merges the streams
+#     still reads a verdict and nothing else;
+#   * the self-only tier refuses what the app imports — loopback, localhost,
+#     0.0.0.0, :: — on BOTH schemes and on BOTH addresses, and unknown keys pass;
+#   * a code on argv is refused before anything runs (the usage table above), the
+#     command writes nothing, and the hidden prompt honours q.
+
+CC_TOKEN='not-a-real-token-0001'
+CC_CRED='not-a-real-credential-0002'
+CC_HOME=""
+
+check_code_home() { # the isolated HOME every --check-code run gets
+  [ -n "$CC_HOME" ] || { CC_HOME="$TMP/check-code-home"; mkdir -p "$CC_HOME"; }
+}
+
+check_code_run() { # check_code_run <line> -> stdout in $TMP/cc.out, stderr in $TMP/cc.err
+  check_code_home
+  local rc=0
+  printf '%s\n' "$1" | env -u XDG_CONFIG_HOME -u CI HOME="$CC_HOME" TERM=dumb \
+    bash "$SCRIPT" --check-code > "$TMP/cc.out" 2>"$TMP/cc.err" || rc=$?
+  return "$rc"
+}
+
+check_code_wrap() { # check_code_wrap <json> -> a v1 code carrying it, padded and unwrapped
+  printf 'conduck-setup:v1:%s' "$(printf '%s' "$1" | base64 | tr -d '\n')"
+}
+
+# The assertions every graded code shares. The leak sentinel is the last of them
+# and runs on every row: no payload VALUE may reach either stream — not the token,
+# not the credential, not a host, and not the code's own base64.
+check_code_assert() { # check_code_assert <name> <rc> <want-exit> <valid|invalid: cat> <code> -> 0 iff it holds
+  local name="$1" rc="$2" want_exit="$3" want_first="$4" code="$5" first lines b64
+  cat "$TMP/cc.out" "$TMP/cc.err" > "$TMP/doctor.out"
+  if [ "$rc" != "$want_exit" ]; then
+    fail_case "$name" "exit $rc, expected $want_exit"; return 1
+  fi
+  first=$(head -n 1 "$TMP/cc.out")
+  lines=$(wc -l < "$TMP/cc.out" | tr -d ' ')
+  case "$want_first" in
+    valid)
+      case "$first" in "valid: "*) ;; *) fail_case "$name" "first line is not a valid: verdict: $first"; return 1 ;; esac
+      if ! grep -qF 'connectivity and certificate trust are unchecked' "$TMP/cc.out"; then
+        fail_case "$name" "the pass line does not say what it did not check"; return 1
+      fi
+      if [ "$lines" != "1" ]; then
+        fail_case "$name" "a pass printed $lines line(s), expected exactly one"; return 1
+      fi ;;
+    *)
+      if [ "$first" != "$want_first" ]; then
+        fail_case "$name" "first line '$first', expected '$want_first'"; return 1
+      fi
+      if [ "$lines" != "2" ]; then
+        fail_case "$name" "a refusal printed $lines line(s), expected the category line and one sentence"; return 1
+      fi ;;
+  esac
+  if [ -s "$TMP/cc.err" ]; then
+    fail_case "$name" "a graded code wrote to stderr: $(head -c 200 "$TMP/cc.err")"; return 1
+  fi
+  b64="${code#conduck-setup:v1:}"
+  # One grep, four patterns: a `|| grep -q` chain reads as a pipe to the suite's
+  # own pipe-search lint.
+  if grep -qF -e "$CC_TOKEN" -e "$CC_CRED" -e 'example' -e '192.168' "$TMP/doctor.out"; then
+    fail_case "$name" "a verdict quoted payload content"; return 1
+  fi
+  if [ "$b64" != "$code" ] && [ "${#b64}" -ge 8 ] && grep -qF "$b64" "$TMP/doctor.out"; then
+    fail_case "$name" "a verdict printed the code back"; return 1
+  fi
+  return 0
+}
+
+# name|expected-exit|expected first stdout line (valid, or invalid: <category>)|JSON payload
+# The runner wraps the JSON into a conduck-setup:v1: code. Placeholders carry what
+# a table cannot: @NAME121@ and @MODEL201@ are one scalar over the app's caps, and
+# @BIDI_NAME@ / @ESC_MODEL@ are computed at run time so no raw control scalar sits
+# in this file. The backslash escapes in the token and credential rows are JSON
+# escapes the parser decodes, which is how a row carries a newline or a tab.
+# (No apostrophes and no pipes anywhere below — the table is single-quoted and
+# pipe-split.)
+CHECK_CODE_PAYLOAD_CASES='
+check-code-passes-a-bearer-https-code|0|valid|{"v":1,"gateway":{"kind":"custom","name":"Rig","url":"https://ai.example.com","auth":"bearer","token":"not-a-real-token-0001"},"transport":"public"}
+check-code-passes-a-keyless-private-ip-plain-http-code|0|valid|{"v":1,"gateway":{"kind":"custom","name":"Rig","url":"http://192.168.1.10:11434","auth":"none"},"transport":"public"}
+check-code-passes-a-dot-local-host|0|valid|{"v":1,"gateway":{"kind":"openclaw","url":"http://gateway.local:18789","auth":"bearer","token":"not-a-real-token-0001"},"transport":"public"}
+check-code-passes-a-link-local-ipv6-literal|0|valid|{"v":1,"gateway":{"kind":"hermes","url":"http://[fe80::1]:8080","auth":"bearer","token":"not-a-real-token-0001"},"transport":"public"}
+check-code-passes-a-zone-scoped-ipv6-literal|0|valid|{"v":1,"gateway":{"kind":"hermes","url":"http://[fe80::1%25en0]:8080","auth":"bearer","token":"not-a-real-token-0001"},"transport":"public"}
+check-code-rejects-a-raw-zone-id|1|invalid: url-host-invalid|{"v":1,"gateway":{"kind":"hermes","url":"http://[fe80::1%en0]:8080","auth":"bearer","token":"not-a-real-token-0001"},"transport":"public"}
+check-code-rejects-a-zero-width-space-inside-a-url|1|invalid: url-host-invalid|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com/a@ZWSP@b","auth":"none"},"transport":"public"}
+check-code-passes-a-code-with-a-file-lane|0|valid|{"v":1,"gateway":{"kind":"custom","name":"Rig","url":"https://ai.example.com","auth":"bearer","token":"not-a-real-token-0001","model":"m-1"},"fileServer":{"url":"https://files.example.com:8443","credential":"not-a-real-credential-0002"},"transport":"tailscale"}
+check-code-ignores-unknown-keys|0|valid|{"v":1,"future":true,"gateway":{"kind":"hermes","url":"https://ai.example.com","auth":"bearer","token":"not-a-real-token-0001","certFP":"ignored"},"fileServer":{"url":"https://files.example.com","credential":"not-a-real-credential-0002","folderCapable":"nope","extra":1},"transport":"unknown-transport","extra":{"a":[1]}}
+check-code-rejects-a-stray-token-under-auth-none|1|invalid: keyless-code-carries-token|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none","token":"not-a-real-token-0001"},"transport":"public"}
+check-code-rejects-a-gateway-url-ending-in-v1|1|invalid: gateway-url-ends-in-v1|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com/v1","auth":"none"},"transport":"public"}
+check-code-rejects-a-gateway-url-ending-in-v1-chat-completions|1|invalid: gateway-url-ends-in-v1|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com/api/v1/chat/completions/","auth":"none"},"transport":"public"}
+check-code-passes-a-path-that-merely-contains-v1|0|valid|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com/v1-gateway/api","auth":"none"},"transport":"public"}
+check-code-rejects-a-null-model|1|invalid: null-instead-of-omitted|{"v":1,"gateway":{"kind":"custom","name":"Rig","url":"https://ai.example.com","auth":"none","model":null},"transport":"public"}
+check-code-rejects-a-null-transport|1|invalid: null-instead-of-omitted|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":null}
+check-code-rejects-a-null-delivery-field|1|invalid: null-instead-of-omitted|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"fileServer":{"url":"https://files.example.com","credential":"not-a-real-credential-0002","autoDeliver":null},"transport":"public"}
+check-code-rejects-bearer-without-a-token|1|invalid: bearer-token-missing|{"v":1,"gateway":{"kind":"custom","name":"Rig","url":"https://ai.example.com","auth":"bearer"},"transport":"public"}
+check-code-rejects-bearer-with-an-empty-token|1|invalid: bearer-token-missing|{"v":1,"gateway":{"kind":"custom","name":"Rig","url":"https://ai.example.com","auth":"bearer","token":""},"transport":"public"}
+check-code-rejects-bearer-with-a-null-token|1|invalid: bearer-token-missing|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"bearer","token":null},"transport":"public"}
+check-code-rejects-custom-without-a-name|1|invalid: custom-name-missing|{"v":1,"gateway":{"kind":"custom","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-custom-with-a-blank-name|1|invalid: custom-name-missing|{"v":1,"gateway":{"kind":"custom","name":"   ","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-userinfo-in-the-gateway-url|1|invalid: url-userinfo-present|{"v":1,"gateway":{"kind":"openclaw","url":"https://user:pw@ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-userinfo-wearing-a-private-address|1|invalid: url-userinfo-present|{"v":1,"gateway":{"kind":"openclaw","url":"http://192.168.1.1@evil.example.test","auth":"none"},"transport":"public"}
+check-code-rejects-plain-http-to-a-dotted-domain|1|invalid: plain-http-host-not-local-only|{"v":1,"gateway":{"kind":"openclaw","url":"http://gateway.example.test:8080","auth":"none"},"transport":"public"}
+check-code-rejects-plain-http-to-a-single-label-name|1|invalid: plain-http-host-not-local-only|{"v":1,"gateway":{"kind":"openclaw","url":"http://nas:8080","auth":"none"},"transport":"public"}
+check-code-rejects-plain-http-to-cgnat|1|invalid: plain-http-host-not-local-only|{"v":1,"gateway":{"kind":"openclaw","url":"http://100.64.0.5:8080","auth":"none"},"transport":"public"}
+check-code-rejects-https-loopback-ip|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"https://127.0.0.1:8443","auth":"none"},"transport":"public"}
+check-code-rejects-http-loopback-ip|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"http://127.0.0.1:11434","auth":"none"},"transport":"public"}
+check-code-rejects-https-localhost|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"https://localhost:8443","auth":"none"},"transport":"public"}
+check-code-rejects-http-localhost|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"http://LocalHost:11434","auth":"none"},"transport":"public"}
+check-code-rejects-rooted-localhost|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"https://localhost.:8443","auth":"none"},"transport":"public"}
+check-code-rejects-a-localhost-subdomain|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"https://gw.localhost:8443","auth":"none"},"transport":"public"}
+check-code-rejects-the-unspecified-ipv4-address|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"http://0.0.0.0:11434","auth":"none"},"transport":"public"}
+check-code-rejects-the-ipv6-loopback|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"https://[::1]:8443","auth":"none"},"transport":"public"}
+check-code-rejects-the-unspecified-ipv6-address|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"http://[::]:11434","auth":"none"},"transport":"public"}
+check-code-rejects-loopback-as-a-decimal-integer|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"https://2130706433","auth":"none"},"transport":"public"}
+check-code-rejects-loopback-in-short-form|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"https://127.1:8443","auth":"none"},"transport":"public"}
+check-code-rejects-loopback-in-octal|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"https://0177.0.0.1","auth":"none"},"transport":"public"}
+check-code-rejects-loopback-in-hex|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"https://0x7f000001","auth":"none"},"transport":"public"}
+check-code-rejects-a-bare-zero-host|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"https://0","auth":"none"},"transport":"public"}
+check-code-rejects-long-form-ipv6-loopback|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"https://[0:0:0:0:0:0:0:1]:8443","auth":"none"},"transport":"public"}
+check-code-rejects-zero-padded-ipv6-loopback|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"https://[::0001]","auth":"none"},"transport":"public"}
+check-code-rejects-ipv4-mapped-loopback|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"https://[::ffff:127.0.0.1]","auth":"none"},"transport":"public"}
+check-code-rejects-ipv4-compatible-loopback|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"https://[::127.0.0.1]","auth":"none"},"transport":"public"}
+check-code-passes-a-public-decimal-integer-host|0|valid|{"v":1,"gateway":{"kind":"openclaw","url":"https://134744072","auth":"none"},"transport":"public"}
+check-code-rejects-a-malformed-ipv6-literal|1|invalid: url-host-invalid|{"v":1,"gateway":{"kind":"openclaw","url":"http://[fd00:::1]","auth":"none"},"transport":"public"}
+check-code-rejects-a-one-hextet-ipv6-literal|1|invalid: url-host-invalid|{"v":1,"gateway":{"kind":"openclaw","url":"http://[fd00]","auth":"none"},"transport":"public"}
+check-code-rejects-junk-after-an-ipv6-bracket|1|invalid: url-host-invalid|{"v":1,"gateway":{"kind":"openclaw","url":"https://[fd00::1]junk]:443","auth":"none"},"transport":"public"}
+check-code-rejects-a-lone-surrogate-anywhere|1|invalid: malformed-json|{"v":1,"ignored":"@SURROGATE@","gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-non-finite-number-anywhere|1|invalid: malformed-json|{"v":1,"ignored":1e400,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-passes-a-39-digit-integer-in-an-ignored-key|0|valid|{"v":1,"ignored":@INT39@,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-41-character-integer-literal-in-an-ignored-key|1|invalid: number-literal-too-long|{"v":1,"ignored":@INT41@,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-41-character-integer-literal-as-v|1|invalid: number-literal-too-long|{"v":@INT41@,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-41-character-integer-literal-in-a-nested-ignored-object|1|invalid: number-literal-too-long|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none","x-vendor":{"n":[@INT41@]}},"transport":"public"}
+check-code-passes-1e308-in-an-ignored-key|0|valid|{"v":1,"ignored":1e308,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-1e309-as-not-finite|1|invalid: malformed-json|{"v":1,"ignored":1e309,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-passes-nesting-the-app-accepts|0|valid|{"v":1,"ignored":@DEEP@,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-passes-nesting-at-the-app-parser-limit|0|valid|{"v":1,"ignored":@DEEPOBJ511@,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-nesting-past-the-app-parser-limit|1|invalid: malformed-json|{"v":1,"ignored":@DEEPOBJ512@,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-nesting-past-the-interpreter|1|invalid: malformed-json|{"v":1,"ignored":@DEEPER@,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-repeated-url-loopback-first|1|invalid: malformed-json|{"v":1,"gateway":{"kind":"openclaw","url":"https://127.0.0.1:8480","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-repeated-url-loopback-last|1|invalid: malformed-json|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","url":"https://127.0.0.1:8480","auth":"none"},"transport":"public"}
+check-code-rejects-a-repeated-key-with-identical-values|1|invalid: malformed-json|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none","auth":"none"},"transport":"public"}
+check-code-rejects-a-repeated-v|1|invalid: malformed-json|{"v":1,"v":2,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-repeated-key-spelled-as-an-escape|1|invalid: malformed-json|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none","\u0061uth":"bearer"},"transport":"public"}
+check-code-rejects-a-repeated-key-in-an-ignored-object|1|invalid: malformed-json|{"v":1,"x-vendor":{"a":1,"a":2},"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-passes-the-same-key-in-two-objects|0|valid|{"v":1,"x-vendor":{"url":"https://127.0.0.1"},"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-passes-finite-numbers-in-ignored-keys|0|valid|{"v":1,"f":1.5,"n":-3,"big":9007199254740993,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-zero-width-space-name|1|invalid: custom-name-missing|{"v":1,"gateway":{"kind":"custom","name":"@ZWSP_NAME@","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-non-http-scheme|1|invalid: url-scheme-not-allowed|{"v":1,"gateway":{"kind":"openclaw","url":"ftp://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-schemeless-address|1|invalid: url-scheme-not-allowed|{"v":1,"gateway":{"kind":"openclaw","url":"ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-hostless-url|1|invalid: url-host-invalid|{"v":1,"gateway":{"kind":"openclaw","url":"https:///v1","auth":"none"},"transport":"public"}
+check-code-rejects-an-empty-url|1|invalid: url-host-invalid|{"v":1,"gateway":{"kind":"openclaw","url":"","auth":"none"},"transport":"public"}
+check-code-rejects-whitespace-inside-a-url|1|invalid: url-host-invalid|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com/a b","auth":"none"},"transport":"public"}
+check-code-rejects-a-non-ascii-letter-in-a-url-path|1|invalid: url-host-invalid|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com/caf\u00e9","auth":"none"},"transport":"public"}
+check-code-rejects-a-non-ascii-letter-in-a-file-server-path|1|invalid: file-server-url-invalid|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"fileServer":{"url":"https://files.example.com/caf\u00e9","credential":"not-a-real-credential-0002"},"transport":"public"}
+check-code-rejects-a-bad-port|1|invalid: url-host-invalid|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com:99999","auth":"none"},"transport":"public"}
+check-code-rejects-a-missing-v|1|invalid: missing-required-field|{"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-non-integer-v|1|invalid: field-wrong-type|{"v":"1","gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-boolean-v|1|invalid: field-wrong-type|{"v":true,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-json-v-two|1|invalid: unsupported-version|{"v":2,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-missing-gateway|1|invalid: missing-required-field|{"v":1,"transport":"public"}
+check-code-rejects-a-gateway-that-is-not-an-object|1|invalid: field-wrong-type|{"v":1,"gateway":"https://ai.example.com","transport":"public"}
+check-code-rejects-a-missing-kind|1|invalid: missing-required-field|{"v":1,"gateway":{"url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-an-unknown-kind|1|invalid: field-value-not-allowed|{"v":1,"gateway":{"kind":"openrouter","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-missing-url|1|invalid: missing-required-field|{"v":1,"gateway":{"kind":"openclaw","auth":"none"},"transport":"public"}
+check-code-rejects-a-missing-auth|1|invalid: missing-required-field|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","token":"not-a-real-token-0001"},"transport":"public"}
+check-code-rejects-an-unknown-auth|1|invalid: field-value-not-allowed|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"basic"},"transport":"public"}
+check-code-rejects-a-name-over-the-cap|1|invalid: text-too-long|{"v":1,"gateway":{"kind":"custom","name":"@NAME121@","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-model-over-the-cap|1|invalid: text-too-long|{"v":1,"gateway":{"kind":"custom","name":"Rig","model":"@MODEL201@","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-bidi-override-in-a-name|1|invalid: control-characters-in-text|{"v":1,"gateway":{"kind":"custom","name":"@BIDI_NAME@","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-control-scalar-in-a-model|1|invalid: control-characters-in-text|{"v":1,"gateway":{"kind":"custom","name":"Rig","model":"@ESC_MODEL@","url":"https://ai.example.com","auth":"none"},"transport":"public"}
+check-code-rejects-a-newline-in-the-token|1|invalid: control-characters-in-text|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"bearer","token":"tok-first\ntok-second"},"transport":"public"}
+check-code-rejects-userinfo-in-the-file-server-url|1|invalid: file-server-url-invalid|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"fileServer":{"url":"https://conduck:pw@files.example.com","credential":"not-a-real-credential-0002"},"transport":"public"}
+check-code-rejects-plain-http-file-server-on-a-domain|1|invalid: file-server-url-invalid|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"fileServer":{"url":"http://files.example.test","credential":"not-a-real-credential-0002"},"transport":"public"}
+check-code-rejects-a-loopback-file-server|1|invalid: address-only-reachable-from-the-gateway-itself|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"fileServer":{"url":"https://127.0.0.1:8443","credential":"not-a-real-credential-0002"},"transport":"public"}
+check-code-rejects-a-file-server-without-a-credential|1|invalid: missing-required-field|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"fileServer":{"url":"https://files.example.com"},"transport":"public"}
+check-code-rejects-a-file-server-with-an-empty-credential|1|invalid: missing-required-field|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"fileServer":{"url":"https://files.example.com","credential":""},"transport":"public"}
+check-code-rejects-a-null-file-server|1|invalid: field-wrong-type|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"fileServer":null,"transport":"public"}
+check-code-rejects-a-tab-in-the-file-credential|1|invalid: control-characters-in-text|{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"fileServer":{"url":"https://files.example.com","credential":"pass-first\tpass-second"},"transport":"public"}
+'
+
+# name|expected-exit|expected first stdout line|the raw line, verbatim
+# Lines a JSON table cannot express: the wrong prefix, the version segment, base64
+# that is not base64, base64 of something that is not a JSON object. @NOT_JSON@ and
+# @JSON_ARRAY@ are base64 the runner computes, so no row here has to be right by hand.
+CHECK_CODE_RAW_CASES='
+check-code-rejects-the-wrong-prefix|1|invalid: not-a-setup-code|conduck-setuo:v1:e30=
+check-code-rejects-random-text|1|invalid: not-a-setup-code|https://example.com/some-random-qr
+check-code-rejects-a-version-two-segment|1|invalid: unsupported-version|conduck-setup:v2:e30=
+check-code-rejects-a-zero-padded-version-segment|1|invalid: unsupported-version|conduck-setup:v01:e30=
+check-code-rejects-a-prefix-with-nothing-after-it|1|invalid: malformed-base64|conduck-setup:v1:
+check-code-rejects-a-prefix-with-no-colon|1|invalid: malformed-base64|conduck-setup:v1
+check-code-rejects-bad-base64|1|invalid: malformed-base64|conduck-setup:v1:!!!not-base64!!!
+check-code-does-not-repad-base64|1|invalid: malformed-base64|conduck-setup:v1:e30
+check-code-rejects-over-padded-base64|1|invalid: malformed-base64|conduck-setup:v1:e30==
+check-code-rejects-base64-with-five-pad-characters|1|invalid: malformed-base64|conduck-setup:v1:e30=====
+check-code-rejects-padding-in-the-middle|1|invalid: malformed-base64|conduck-setup:v1:e3==0=
+check-code-rejects-base64-of-non-json|1|invalid: malformed-json|conduck-setup:v1:@NOT_JSON@
+check-code-rejects-a-json-array|1|invalid: malformed-json|conduck-setup:v1:@JSON_ARRAY@
+check-code-rejects-an-empty-object|1|invalid: missing-required-field|conduck-setup:v1:e30=
+'
+
+# The bytes a pipe-separated table cannot carry, each computed rather than typed:
+# the two over-cap strings, the RIGHT-TO-LEFT OVERRIDE (raw in the JSON, which is
+# legal there), an ESC spelled as the JSON escape the parser decodes, and the two
+# base64 blobs. A function, not an inline case, for emit_placeholder's reason.
+check_code_placeholders() { # check_code_placeholders <text> -> the text with @…@ resolved
+  local s="$1" long
+  case "$s" in
+    *@NAME121@*)   long=$(python3 -c 'import sys; sys.stdout.write("a" * 121)'); s="${s//@NAME121@/$long}" ;;
+  esac
+  case "$s" in
+    *@MODEL201@*)  long=$(python3 -c 'import sys; sys.stdout.write("m" * 201)'); s="${s//@MODEL201@/$long}" ;;
+  esac
+  case "$s" in
+    *@BIDI_NAME@*) long=$(python3 -c 'import sys; sys.stdout.write("Rig" + chr(0x202E) + "qux")'); s="${s//@BIDI_NAME@/$long}" ;;
+  esac
+  case "$s" in
+    *@ESC_MODEL@*) long=$(python3 -c 'import sys; sys.stdout.write("m" + chr(92) + "u001b[2J")'); s="${s//@ESC_MODEL@/$long}" ;;
+  esac
+  case "$s" in
+    *@SURROGATE@*) long=$(python3 -c 'import sys; sys.stdout.write(chr(92) + "ud800")'); s="${s//@SURROGATE@/$long}" ;;
+  esac
+  # Two integer LITERALS either side of the validator's own bound on a number's
+  # written length (CHECK_CODE_MAX_NUMBER_CHARS): 39 digits imports and is graded
+  # valid — the value is never bounded — and 41 characters is refused before the
+  # value exists. The exact bound is followed from the artifact by
+  # run_check_code_number_literal_bound_case; these two rows are the spec's own
+  # examples.
+  case "$s" in
+    *@INT39@*)     long=$(python3 -c 'import sys; sys.stdout.write("1" + "0" * 38)'); s="${s//@INT39@/$long}" ;;
+  esac
+  case "$s" in
+    *@INT41@*)     long=$(python3 -c 'import sys; sys.stdout.write("1" + "0" * 40)'); s="${s//@INT41@/$long}" ;;
+  esac
+  case "$s" in
+    *@DEEPER@*)    long=$(python3 -c 'import sys; sys.stdout.write("[" * 1100 + "0" + "]" * 1100)'); s="${s//@DEEPER@/$long}" ;;
+  esac
+  case "$s" in
+    *@DEEP@*)      long=$(python3 -c 'import sys; sys.stdout.write("[" * 64 + "0" + "]" * 64)'); s="${s//@DEEP@/$long}" ;;
+  esac
+  # Foundation stops at 512 nested containers (measured on the app parser, objects
+  # counted from the payload root). 511 objects under the root is the deepest a
+  # code can go and still import; 512 is the first depth the app refuses.
+  case "$s" in
+    *@DEEPOBJ511@*) long=$(python3 -c 'import sys; sys.stdout.write("{\"a\":" * 511 + "0" + "}" * 511)'); s="${s//@DEEPOBJ511@/$long}" ;;
+  esac
+  case "$s" in
+    *@DEEPOBJ512@*) long=$(python3 -c 'import sys; sys.stdout.write("{\"a\":" * 512 + "0" + "}" * 512)'); s="${s//@DEEPOBJ512@/$long}" ;;
+  esac
+  case "$s" in
+    *@ZWSP_NAME@*) long=$(python3 -c 'import sys; sys.stdout.write(chr(0x200B) + chr(0x200B))'); s="${s//@ZWSP_NAME@/$long}" ;;
+  esac
+  case "$s" in
+    *@ZWSP@*)      long=$(python3 -c 'import sys; sys.stdout.write(chr(0x200B))'); s="${s//@ZWSP@/$long}" ;;
+  esac
+  case "$s" in
+    *@NOT_JSON@*)  long=$(printf 'not json at all' | base64 | tr -d '\n'); s="${s//@NOT_JSON@/$long}" ;;
+  esac
+  case "$s" in
+    *@JSON_ARRAY@*) long=$(printf '[1]' | base64 | tr -d '\n'); s="${s//@JSON_ARRAY@/$long}" ;;
+  esac
+  printf '%s' "$s"
+}
+
+run_check_code_payload_case() { # run_check_code_payload_case <table-row>
+  local name expexit want json code rc=0 rest="$1"
+  name="${rest%%|*}"; rest="${rest#*|}"
+  expexit="${rest%%|*}"; rest="${rest#*|}"
+  want="${rest%%|*}"; json="${rest#*|}"
+  json=$(check_code_placeholders "$json")
+  code=$(check_code_wrap "$json")
+  check_code_run "$code" || rc=$?
+  check_code_assert "$name" "$rc" "$expexit" "$want" "$code" || return
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+run_check_code_raw_case() { # run_check_code_raw_case <table-row>
+  local name expexit want line rc=0 rest="$1"
+  name="${rest%%|*}"; rest="${rest#*|}"
+  expexit="${rest%%|*}"; rest="${rest#*|}"
+  want="${rest%%|*}"; line="${rest#*|}"
+  line=$(check_code_placeholders "$line")
+  check_code_run "$line" || rc=$?
+  check_code_assert "$name" "$rc" "$expexit" "$want" "$line" || return
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# The bound is read out of the artifact rather than written here, so the case
+# follows the constant — and asserts the constant is there to be followed, because
+# a bound that became a literal in prose is one nothing enforces.
+run_check_code_oversize_case() {
+  local name="check-code-refuses-an-oversized-line-before-decoding" rc=0 bound line
+  bound=$(sed -n 's/^CHECK_CODE_MAX_BYTES=\([0-9][0-9]*\)$/\1/p' "$SCRIPT")
+  if [ -z "$bound" ]; then
+    fail_case "$name" "CHECK_CODE_MAX_BYTES is not a named constant in the artifact"; return
+  fi
+  # One over the bound, and NOT valid base64 past it: a bound applied after decoding
+  # would report malformed-base64 here, which is the defect this case exists to see.
+  line="conduck-setup:v1:$(python3 -c 'import sys; sys.stdout.write("A" * int(sys.argv[1]))' "$bound")"
+  check_code_run "$line" || rc=$?
+  check_code_assert "$name" "$rc" 1 "invalid: payload-too-large" "$line" || return
+  # A line AT the bound is graded, not refused for its size — with a CRLF ending,
+  # which must not eat into the bound either.
+  rc=0
+  line="conduck-setup:v1:$(python3 -c 'import sys; sys.stdout.write("A" * (int(sys.argv[1]) - len("conduck-setup:v1:")))' "$bound")"
+  check_code_home
+  printf '%s\r\n' "$line" | env -u XDG_CONFIG_HOME -u CI HOME="$CC_HOME" TERM=dumb \
+    bash "$SCRIPT" --check-code > "$TMP/cc.out" 2>"$TMP/cc.err" || rc=$?
+  cat "$TMP/cc.out" "$TMP/cc.err" > "$TMP/doctor.out"
+  if grep -qF 'payload-too-large' "$TMP/cc.out"; then
+    fail_case "$name" "a line exactly at the bound was refused for its size"; return
+  fi
+  # The bound is BYTES, whatever bash counts: a line under the bound in characters
+  # and over it in bytes is refused, never read partway and graded as whole.
+  rc=0
+  line="$(python3 -c 'import sys; sys.stdout.write(("\u00a0" * (int(sys.argv[1]) // 2 + 8)) + "conduck-setup:v1:e30=")' "$bound")"
+  check_code_run "$line" || rc=$?
+  check_code_assert "$name" "$rc" 1 "invalid: payload-too-large" "$line" || return
+  # A NUL byte is never dropped on the way in: bash would hold only what came
+  # before it, and grade a code the line never was.
+  rc=0
+  check_code_home
+  printf 'conduck-setup:v1:e30=\0GARBAGE\n' | env -u XDG_CONFIG_HOME -u CI HOME="$CC_HOME" TERM=dumb \
+    bash "$SCRIPT" --check-code > "$TMP/cc.out" 2>"$TMP/cc.err" || rc=$?
+  check_code_assert "$name" "$rc" 1 "invalid: not-a-setup-code" "conduck-setup:v1:e30=" || return
+  # Bytes that are not UTF-8 are not a code either.
+  rc=0
+  printf 'conduck-setup:v1:e30=\377\n' | env -u XDG_CONFIG_HOME -u CI HOME="$CC_HOME" TERM=dumb \
+    bash "$SCRIPT" --check-code > "$TMP/cc.out" 2>"$TMP/cc.err" || rc=$?
+  check_code_assert "$name" "$rc" 1 "invalid: not-a-setup-code" "conduck-setup:v1:e30=" || return
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# The bound on a number LITERAL is read out of the artifact, as the line bound is,
+# so the case follows the constant and asserts it is there to be followed. A
+# literal exactly at the bound is graded (valid — the value is not bounded), one
+# character over is refused wherever it sits and whatever its sign, and the
+# category is its own so a builder can tell it from a parse failure.
+run_check_code_number_literal_bound_case() {
+  local name="check-code-refuses-a-number-literal-over-its-bound" rc=0 bound literal json code
+  bound=$(sed -n 's/^CHECK_CODE_MAX_NUMBER_CHARS=\([0-9][0-9]*\)$/\1/p' "$SCRIPT")
+  if [ -z "$bound" ]; then
+    fail_case "$name" "CHECK_CODE_MAX_NUMBER_CHARS is not a named constant in the artifact"; return
+  fi
+  # AT the bound: an integer written in exactly that many characters imports on
+  # the app side (measured: Foundation reads it) and is graded valid here.
+  literal=$(python3 -c 'import sys; sys.stdout.write("1" + "0" * (int(sys.argv[1]) - 1))' "$bound")
+  json='{"v":1,"ignored":'"$literal"',"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}'
+  code=$(check_code_wrap "$json")
+  check_code_run "$code" || rc=$?
+  check_code_assert "$name" "$rc" 0 valid "$code" || return
+  # ONE character over, positive.
+  rc=0
+  literal=$(python3 -c 'import sys; sys.stdout.write("1" + "0" * int(sys.argv[1]))' "$bound")
+  json='{"v":1,"ignored":'"$literal"',"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}'
+  code=$(check_code_wrap "$json")
+  check_code_run "$code" || rc=$?
+  check_code_assert "$name" "$rc" 1 "invalid: number-literal-too-long" "$code" || return
+  # The sign counts: a minus in front of a literal AT the bound puts it over.
+  rc=0
+  literal=$(python3 -c 'import sys; sys.stdout.write("-1" + "0" * (int(sys.argv[1]) - 1))' "$bound")
+  json='{"v":1,"ignored":'"$literal"',"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}'
+  code=$(check_code_wrap "$json")
+  check_code_run "$code" || rc=$?
+  check_code_assert "$name" "$rc" 1 "invalid: number-literal-too-long" "$code" || return
+  # A float literal is bounded the same way — the digits, point and exponent all
+  # count — and one over the bound is this category, not the finite rule.
+  rc=0
+  literal=$(python3 -c 'import sys; sys.stdout.write("1." + "0" * (int(sys.argv[1]) - 4) + "e10")' "$bound")
+  json='{"v":1,"ignored":'"$literal"',"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"transport":"public"}'
+  code=$(check_code_wrap "$json")
+  check_code_run "$code" || rc=$?
+  check_code_assert "$name" "$rc" 1 "invalid: number-literal-too-long" "$code" || return
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# An over-bound line is refused, and the REST of it is drained to its newline
+# before the refusal — on the pipe as at the prompt — so a caller sharing the
+# descriptor reads the next line as the next code, never the tail of the refused
+# one. The subshell reads that next line itself after the command exits. The line
+# here is twice the bound, inside CHECK_CODE_MAX_DRAIN_BYTES (the bounded-drain
+# case below asserts that), so the whole tail is drained and the next line stands.
+run_check_code_drains_oversized_line_case() {
+  local name="check-code-drains-an-oversized-line-from-a-shared-pipe" rc=0 bound line next
+  bound=$(sed -n 's/^CHECK_CODE_MAX_BYTES=\([0-9][0-9]*\)$/\1/p' "$SCRIPT")
+  if [ -z "$bound" ]; then
+    fail_case "$name" "CHECK_CODE_MAX_BYTES is not a named constant in the artifact"; return
+  fi
+  check_code_home
+  # Well over the bound (twice it), so the drain has real work: the intake stops
+  # reading at the bound plus three bytes, and everything after that is the tail.
+  line="conduck-setup:v1:$(python3 -c 'import sys; sys.stdout.write("A" * (2 * int(sys.argv[1])))' "$bound")"
+  printf '%s\nNEXT-LINE-STAYS-IN-THE-PIPE\n' "$line" | {
+    env -u XDG_CONFIG_HOME -u CI HOME="$CC_HOME" TERM=dumb \
+      bash "$SCRIPT" --check-code > "$TMP/cc.out" 2>"$TMP/cc.err" || printf '%s' "$?" > "$TMP/cc.rc"
+    IFS= read -r next || true
+    printf '%s' "$next" > "$TMP/cc.next"
+  }
+  [ -s "$TMP/cc.rc" ] && rc=$(cat "$TMP/cc.rc")
+  rm -f "$TMP/cc.rc"
+  check_code_assert "$name" "$rc" 1 "invalid: payload-too-large" "$line" || return
+  next=$(cat "$TMP/cc.next")
+  if [ "$next" != "NEXT-LINE-STAYS-IN-THE-PIPE" ]; then
+    fail_case "$name" "after the refusal the pipe did not stand at the next line — the caller read '${next:0:60}' (${#next} bytes)"; return
+  fi
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# The drain is BOUNDED. A producer that never sends a newline and never closes
+# the pipe would otherwise hold the command forever; past CHECK_CODE_MAX_DRAIN_BYTES
+# further bytes the drain stops and the refusal is payload-too-large as before.
+# The producer here writes past both bounds with no newline and then holds the
+# pipe open — a drain that ran to the newline would still be blocked when the
+# wait below gives up — and its pid is recorded so the hold is released after
+# the verdict, whichever way the case went. The hold is self-limiting (45 s, past
+# the 30 s wait) because the suite's cleanup trap tracks only its fixture servers:
+# an interrupted run leaves nothing behind for longer than that.
+run_check_code_drain_bound_case() {
+  local name="check-code-stops-draining-a-line-that-never-ends" rc=0 bound drain line i pipeline producer returned=false
+  bound=$(sed -n 's/^CHECK_CODE_MAX_BYTES=\([0-9][0-9]*\)$/\1/p' "$SCRIPT")
+  drain=$(sed -n 's/^CHECK_CODE_MAX_DRAIN_BYTES=\([0-9][0-9]*\)$/\1/p' "$SCRIPT")
+  if [ -z "$bound" ] || [ -z "$drain" ]; then
+    fail_case "$name" "CHECK_CODE_MAX_BYTES or CHECK_CODE_MAX_DRAIN_BYTES is not a named constant in the artifact"; return
+  fi
+  # The shared-pipe case above drains a line of twice the bound to its newline; a
+  # drain bound under that would turn its pass into a mid-line stop.
+  if [ "$drain" -lt "$((2 * bound))" ]; then
+    fail_case "$name" "CHECK_CODE_MAX_DRAIN_BYTES ($drain) is under twice CHECK_CODE_MAX_BYTES ($bound) — the shared-pipe case no longer drains its line"; return
+  fi
+  check_code_home
+  rm -f "$TMP/cc.rc" "$TMP/cc.producer"
+  line="conduck-setup:v1:$(python3 -c 'import sys; sys.stdout.write("A" * int(sys.argv[1]))' "$((bound + drain + 1024))")"
+  CC_LINE="$line" python3 -c '
+import os, sys, time
+open(sys.argv[1], "w").write(str(os.getpid()))
+sys.stdout.write(os.environ["CC_LINE"]); sys.stdout.flush()
+time.sleep(45)
+' "$TMP/cc.producer" | {
+    env -u XDG_CONFIG_HOME -u CI HOME="$CC_HOME" TERM=dumb \
+      bash "$SCRIPT" --check-code > "$TMP/cc.out" 2>"$TMP/cc.err"; printf '%s' "$?" > "$TMP/cc.rc"
+  } &
+  pipeline=$!
+  i=0
+  while [ "$i" -lt 150 ]; do
+    if [ -s "$TMP/cc.rc" ]; then returned=true; break; fi
+    sleep 0.2; i=$((i+1))
+  done
+  producer=$(cat "$TMP/cc.producer" 2>/dev/null || true)
+  [ -z "$producer" ] || kill "$producer" 2>/dev/null
+  wait "$pipeline" 2>/dev/null || true
+  if ! $returned; then
+    cat "$TMP/cc.out" "$TMP/cc.err" > "$TMP/doctor.out" 2>/dev/null
+    fail_case "$name" "the command did not return within 30 s on an over-bound line with no newline and no end of input — the drain is unbounded"; return
+  fi
+  rc=$(cat "$TMP/cc.rc")
+  rm -f "$TMP/cc.rc" "$TMP/cc.producer"
+  check_code_assert "$name" "$rc" 1 "invalid: payload-too-large" "$line" || return
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# The URL-text rule is ONE definition on both sides, and this case runs both
+# commands on the SAME address: a non-ASCII letter in the path — printable to
+# every python, and admissible to the app's URL parser — is refused by --emit-code
+# before it mints and by --check-code as url-host-invalid (file-server-url-invalid
+# on the file lane), so a code this tool would not print is a code it would not
+# pass, and neither verdict depends on the interpreter's Unicode tables.
+run_url_text_non_ascii_parity_case() {
+  local name="url-text-rule-refuses-a-non-ascii-letter-on-both-sides" rc=0 code
+  emit_run "CONDUCK_TOKEN=$EMIT_TOKEN" -- --emit-code --url 'https://gw.example.test/café' || rc=$?
+  cat "$TMP/emit.out" "$TMP/emit.err" > "$TMP/doctor.out"
+  if [ "$rc" != "2" ] || ! grep -qF 'outside ASCII' "$TMP/doctor.out"; then
+    fail_case "$name" "--emit-code exited $rc on a non-ASCII path (expected 2, naming a character outside ASCII)"; return
+  fi
+  rc=0
+  code=$(check_code_wrap '{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com/café","auth":"none"},"transport":"public"}')
+  check_code_run "$code" || rc=$?
+  check_code_assert "$name" "$rc" 1 "invalid: url-host-invalid" "$code" || return
+  rc=0
+  emit_run "CONDUCK_TOKEN=$EMIT_TOKEN" "CONDUCK_FILES_PASS=fs-pass" -- --emit-code --url "$EMIT_GW" --files-url 'https://files.example.test/café' || rc=$?
+  cat "$TMP/emit.out" "$TMP/emit.err" > "$TMP/doctor.out"
+  if [ "$rc" != "2" ] || ! grep -qF 'outside ASCII' "$TMP/doctor.out"; then
+    fail_case "$name" "--emit-code exited $rc on a non-ASCII file-server path (expected 2, naming a character outside ASCII)"; return
+  fi
+  rc=0
+  code=$(check_code_wrap '{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"none"},"fileServer":{"url":"https://files.example.com/café","credential":"not-a-real-credential-0002"},"transport":"public"}')
+  check_code_run "$code" || rc=$?
+  check_code_assert "$name" "$rc" 1 "invalid: file-server-url-invalid" "$code" || return
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# A Windows paste ends in CRLF and a terminal paste often carries a space; the app
+# trims both, so the validator must — a refusal here would fail codes that import.
+run_check_code_crlf_case() {
+  local name="check-code-trims-a-crlf-paste" rc=0 code
+  check_code_home
+  code=$(check_code_wrap '{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"bearer","token":"not-a-real-token-0001"},"transport":"public"}')
+  printf '  %s \r\n' "$code" | env -u XDG_CONFIG_HOME -u CI HOME="$CC_HOME" TERM=dumb \
+    bash "$SCRIPT" --check-code > "$TMP/cc.out" 2>"$TMP/cc.err" || rc=$?
+  check_code_assert "$name" "$rc" 0 valid "$code" || return
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# Nothing arrived, nothing was graded: no verdict line at all, because an
+# "invalid:" over a code that does not exist would be a lie about a code, and the
+# reason goes to stderr where a runtime failure belongs.
+run_check_code_empty_stdin_case() {
+  local name="check-code-with-no-input-gives-no-verdict" rc=0
+  check_code_home
+  env -u XDG_CONFIG_HOME -u CI HOME="$CC_HOME" TERM=dumb \
+    bash "$SCRIPT" --check-code > "$TMP/cc.out" 2>"$TMP/cc.err" </dev/null || rc=$?
+  cat "$TMP/cc.out" "$TMP/cc.err" > "$TMP/doctor.out"
+  if [ "$rc" != "1" ]; then
+    fail_case "$name" "exit $rc, expected 1"; return
+  fi
+  if [ -s "$TMP/cc.out" ]; then
+    fail_case "$name" "stdout carried a verdict for a code that never arrived: $(head -c 200 "$TMP/cc.out")"; return
+  fi
+  if ! grep -qF 'No setup code arrived on stdin' "$TMP/cc.err" || ! grep -qF 'Error:' "$TMP/cc.err"; then
+    fail_case "$name" "the empty-stdin failure did not say what was missing"; return
+  fi
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# Nothing about this host changes, on a pass and on a refusal alike. Same shape as
+# emit-code-writes-nothing: the state directory is created lazily, so "no new files
+# at all" is the only form of this that cannot pass by accident. The scratch HOME
+# is a name nothing else in the run uses, so it is fresh without a sweep.
+run_check_code_writes_nothing_case() {
+  local name="check-code-writes-nothing" rc=0 before after diff_out code
+  local chome="$TMP/check-code-scratch-home"
+  mkdir -p "$chome"
+  before=$(find "$chome" | sort)
+  code=$(check_code_wrap '{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"bearer","token":"not-a-real-token-0001"},"fileServer":{"url":"https://files.example.com","credential":"not-a-real-credential-0002"},"transport":"public"}')
+  printf '%s\n' "$code" | env -u XDG_CONFIG_HOME -u CI HOME="$chome" TERM=dumb \
+    bash "$SCRIPT" --check-code > "$TMP/cc.out" 2>"$TMP/cc.err" || rc=$?
+  check_code_assert "$name" "$rc" 0 valid "$code" || return
+  rc=0
+  printf '%s\n' 'conduck-setup:v1:!!!' | env -u XDG_CONFIG_HOME -u CI HOME="$chome" TERM=dumb \
+    bash "$SCRIPT" --check-code > "$TMP/cc.out" 2>"$TMP/cc.err" || rc=$?
+  check_code_assert "$name" "$rc" 1 "invalid: malformed-base64" 'conduck-setup:v1:!!!' || return
+  after=$(find "$chome" | sort)
+  if [ "$before" != "$after" ]; then
+    diff_out=$(diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") | tr '\n' ' ')
+    fail_case "$name" "--check-code touched the filesystem: $diff_out"; return
+  fi
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# At a terminal the code comes in at the hidden prompt, and the prompt keeps the
+# contract every prompt in this tool keeps: q stops the RUN at exit 3 with the
+# read-only wording — nothing here can have changed anything — and the verdict for
+# a pasted code is the same line the piped form prints. (The PTY harness feeds its
+# input before the prompt arms read -s, so the transcript can carry the line
+# discipline's echo of the paste; that is the terminal, not the script, and it is
+# not asserted either way.)
+run_check_code_prompt_case() {
+  local name="check-code-reads-the-code-at-a-hidden-prompt" rc=0 code
+  check_code_home
+  code=$(check_code_wrap '{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"bearer","token":"not-a-real-token-0001"},"transport":"public"}')
+  PTY_ENV=(HOME="$CC_HOME" XDG_CONFIG_HOME="$TMP/check-code-prompt-state")
+  pty_run 30 "$code"$'\n' --check-code > "$TMP/doctor.out" 2>&1 || rc=$?
+  if [ "$rc" != "0" ]; then
+    fail_case "$name" "a valid code pasted at the prompt exited $rc, expected 0"; return
+  fi
+  if ! grep -qF 'Paste the setup code to check (hidden)' "$TMP/doctor.out"; then
+    fail_case "$name" "the hidden prompt never appeared"; return
+  fi
+  if ! grep -qF 'valid: meets the native-minting rules' "$TMP/doctor.out"; then
+    fail_case "$name" "the pasted code got no verdict"; return
+  fi
+  if grep -qF "$CC_TOKEN" "$TMP/doctor.out"; then
+    fail_case "$name" "the token appeared in the terminal transcript"; return
+  fi
+  rc=0
+  pty_run 30 $'q\n' --check-code > "$TMP/doctor.out" 2>&1 || rc=$?
+  if [ "$rc" != "3" ]; then
+    fail_case "$name" "q at the prompt exited $rc, expected 3"; return
+  fi
+  if ! grep -qF 'Nothing was changed' "$TMP/doctor.out"; then
+    fail_case "$name" "q did not use the read-only stop wording — this command changes nothing"; return
+  fi
+  if grep -qF 'valid:' "$TMP/doctor.out"; then   # matches "invalid:" too
+    fail_case "$name" "q at the prompt still produced a verdict"; return
+  fi
+  # The bytes reach the grader exactly as pasted: a NUL inside the line is refused
+  # as not-a-setup-code at the prompt precisely as it is on stdin. bash's own
+  # `read` (ask_secret) would have dropped the NUL and everything after it, and
+  # graded the code in front of it as valid — the one repair this command must
+  # never make. Fed as hex, because argv cannot carry a NUL.
+  rc=0
+  hex=$(printf '%s' "$code" | od -An -tx1 | tr -d ' \n')
+  PTY_INPUT_HEX=1 PTY_WAIT_FOR='(hidden)' pty_run 30 "${hex}00474152424147450a" --check-code > "$TMP/doctor.out" 2>&1 || rc=$?
+  if [ "$rc" != "1" ]; then
+    fail_case "$name" "a NUL inside the pasted line exited $rc, expected 1"; return
+  fi
+  if ! grep -qF 'invalid: not-a-setup-code' "$TMP/doctor.out"; then
+    fail_case "$name" "a NUL inside the pasted line was repaired away instead of refused"; return
+  fi
+  # A paste longer than the terminal line editor allows (1,024 bytes in canonical
+  # mode on macOS) still arrives whole, because the prompt reads the bytes itself:
+  # a 2,000-byte line under the bound is graded, not truncated — and a truncated
+  # base64 body would have been refused as malformed, which is what this asserts
+  # against.
+  rc=0
+  long=$(check_code_wrap "{\"v\":1,\"gateway\":{\"kind\":\"openclaw\",\"url\":\"https://ai.example.com\",\"auth\":\"bearer\",\"token\":\"not-a-real-token-0001\"},\"pad\":\"$(python3 -c 'import sys; sys.stdout.write("p" * 1400)')\",\"transport\":\"public\"}")
+  PTY_WAIT_FOR='(hidden)' pty_run 30 "$long"$'\n' --check-code > "$TMP/doctor.out" 2>&1 || rc=$?
+  if [ "$rc" != "0" ] || ! grep -qF 'valid: meets the native-minting rules' "$TMP/doctor.out"; then
+    fail_case "$name" "a ${#long}-byte paste at the prompt exited $rc — the hidden read truncated or refused a line under the bound"; return
+  fi
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# A paste that carries more than one line — the code, then whatever else the
+# clipboard held — used to leave the tail in the terminal input queue, where the
+# shell that ran this command read it as its next command line once the hidden
+# prompt handed the terminal back. The prompt flushes the queue before it restores
+# the terminal, so the tail never reaches the shell. Proven with a reader standing
+# in for that shell: after --check-code exits, `read -t` on the same terminal must
+# time out empty rather than receive the pasted tail.
+run_check_code_paste_tail_case() {
+  local name="check-code-discards-a-paste-tail-after-the-code" rc=0 code
+  check_code_home
+  code=$(check_code_wrap '{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"bearer","token":"not-a-real-token-0001"},"transport":"public"}')
+  PTY_WAIT_FOR='(hidden)' env -u CI TERM=dumb HOME="$CC_HOME" XDG_CONFIG_HOME="$TMP/check-code-prompt-state" \
+    python3 "$PTY_RUN" 30 "$code"$'\necho PASTE-TAIL-RAN\n' \
+    bash -c 'bash "$1" --check-code; rc=$?; tail=""; IFS= read -r -t 3 tail; printf "TAIL:[%s]\n" "$tail"; exit "$rc"' _ "$SCRIPT" \
+    > "$TMP/doctor.out" 2>&1 || rc=$?
+  if [ "$rc" != "0" ] || ! grep -qF 'valid: meets the native-minting rules' "$TMP/doctor.out"; then
+    fail_case "$name" "the code ahead of the tail exited $rc without a pass verdict"; return
+  fi
+  if ! grep -qF 'TAIL:[]' "$TMP/doctor.out"; then
+    fail_case "$name" "the reader after --check-code did not time out empty — the pasted tail stayed in the terminal input queue"; return
+  fi
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# A code on argv is refused (the usage table proves the direct form), and NO
+# refusal may quote it back: `--check-code extra "$code"` and `--check-code=$code`
+# both used to reach an "Unknown argument: …" that printed the whole key. The
+# mask reads the prefix in any spelling of its case — a shouted CONDUCK-SETUP: is
+# the same key — and an address carrying user:password@ is masked the same way,
+# so the stray-positional refusal never echoes a credential-bearing argument.
+# The scheme-less shapes are held too: a bare user:password@host (url_has_userinfo
+# needs a scheme and would not see it, so the mask has to on its own), and one
+# whose query carries a nested :// — the `://` a naive scheme strip would cut
+# through and hand the credential back — and a scheme-relative //user:password@host,
+# whose leading slashes would otherwise read as an empty authority; each as a
+# stray positional and as the --url of --emit-code, whose refusal quotes its
+# argument through the same mask.
+run_check_code_argv_never_echoed_case() {
+  local name="check-code-never-echoes-a-code-from-argv" rc=0 code upper userinfo bare nested relative secret
+  check_code_home
+  code=$(check_code_wrap '{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"bearer","token":"not-a-real-token-0001"},"transport":"public"}')
+  upper="CONDUCK-SETUP:V1:${code#conduck-setup:v1:}"
+  userinfo='https://conduck:not-a-real-password-0003@gw.example.test/'
+  bare='conduck:not-a-real-password-0004@gw.example.test/'
+  nested='conduck:not-a-real-password-0005@gw.example.test/r?next=https://relay.example.test/'
+  relative='//conduck:not-a-real-password-0006@gw.example.test/'
+  for form in positional assignment url uppercase userinfo userinfo-bare userinfo-nested userinfo-relative userinfo-bare-url userinfo-nested-url userinfo-relative-url; do
+    rc=0
+    case "$form" in
+      positional) env -u XDG_CONFIG_HOME HOME="$CC_HOME" TERM=dumb bash "$SCRIPT" --check-code extra "$code" \
+                    > "$TMP/doctor.out" 2>&1 </dev/null || rc=$? ;;
+      assignment) env -u XDG_CONFIG_HOME HOME="$CC_HOME" TERM=dumb bash "$SCRIPT" "--check-code=$code" \
+                    > "$TMP/doctor.out" 2>&1 </dev/null || rc=$? ;;
+      url)        env -u XDG_CONFIG_HOME HOME="$CC_HOME" TERM=dumb bash "$SCRIPT" --check-server "$code" \
+                    > "$TMP/doctor.out" 2>&1 </dev/null || rc=$? ;;
+      uppercase)  env -u XDG_CONFIG_HOME HOME="$CC_HOME" TERM=dumb bash "$SCRIPT" --check-code extra "$upper" \
+                    > "$TMP/doctor.out" 2>&1 </dev/null || rc=$? ;;
+      userinfo)   env -u XDG_CONFIG_HOME HOME="$CC_HOME" TERM=dumb bash "$SCRIPT" --check-code extra "$userinfo" \
+                    > "$TMP/doctor.out" 2>&1 </dev/null || rc=$? ;;
+      userinfo-bare)   env -u XDG_CONFIG_HOME HOME="$CC_HOME" TERM=dumb bash "$SCRIPT" --check-code extra "$bare" \
+                    > "$TMP/doctor.out" 2>&1 </dev/null || rc=$? ;;
+      userinfo-nested) env -u XDG_CONFIG_HOME HOME="$CC_HOME" TERM=dumb bash "$SCRIPT" --check-code extra "$nested" \
+                    > "$TMP/doctor.out" 2>&1 </dev/null || rc=$? ;;
+      userinfo-bare-url)   env -u XDG_CONFIG_HOME HOME="$CC_HOME" TERM=dumb bash "$SCRIPT" --emit-code --url "$bare" \
+                    > "$TMP/doctor.out" 2>&1 </dev/null || rc=$? ;;
+      userinfo-nested-url) env -u XDG_CONFIG_HOME HOME="$CC_HOME" TERM=dumb bash "$SCRIPT" --emit-code --url "$nested" \
+                    > "$TMP/doctor.out" 2>&1 </dev/null || rc=$? ;;
+      userinfo-relative) env -u XDG_CONFIG_HOME HOME="$CC_HOME" TERM=dumb bash "$SCRIPT" --check-code extra "$relative" \
+                    > "$TMP/doctor.out" 2>&1 </dev/null || rc=$? ;;
+      userinfo-relative-url) env -u XDG_CONFIG_HOME HOME="$CC_HOME" TERM=dumb bash "$SCRIPT" --emit-code --url "$relative" \
+                    > "$TMP/doctor.out" 2>&1 </dev/null || rc=$? ;;
+    esac
+    if [ "$rc" != "2" ]; then
+      fail_case "$name" "the $form form exited $rc, expected 2"; return
+    fi
+    case "$form" in
+      userinfo*)
+        case "$form" in
+          userinfo)          secret='not-a-real-password-0003' ;;
+          userinfo-bare*)    secret='not-a-real-password-0004' ;;
+          userinfo-relative*) secret='not-a-real-password-0006' ;;
+          *)                 secret='not-a-real-password-0005' ;;
+        esac
+        if grep -qF "$secret" "$TMP/doctor.out"; then
+          fail_case "$name" "the $form form quoted the password back in its refusal"; return
+        fi
+        if ! grep -qF 'user:password@' "$TMP/doctor.out"; then
+          fail_case "$name" "the $form form did not say what it refused to show"; return
+        fi ;;
+      *)
+        if grep -qF "${code#conduck-setup:v1:}" "$TMP/doctor.out"; then
+          fail_case "$name" "the $form form quoted the code back in its refusal"; return
+        fi
+        if ! grep -qF 'a setup code' "$TMP/doctor.out"; then
+          fail_case "$name" "the $form form did not say what it refused to show"; return
+        fi ;;
+    esac
+  done
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# An EMPTY value is still a supplied flag. `--check-code ""`, `--check-code --url ""`
+# and `--check-code --name ""` used to pass in silence, because the accept table
+# inferred "supplied" from a non-empty value; each is exit 2 like its non-empty
+# spelling, and none may reach the grader — stdout carries no verdict, however
+# valid the code on stdin.
+run_check_code_empty_argv_case() {
+  local name="check-code-refuses-an-empty-argument-or-flag" rc=0 code form
+  check_code_home
+  code=$(check_code_wrap '{"v":1,"gateway":{"kind":"openclaw","url":"https://ai.example.com","auth":"bearer","token":"not-a-real-token-0001"},"transport":"public"}')
+  for form in positional url name; do
+    rc=0
+    case "$form" in
+      positional) printf '%s\n' "$code" | env -u XDG_CONFIG_HOME HOME="$CC_HOME" TERM=dumb bash "$SCRIPT" --check-code "" \
+                    > "$TMP/cc.out" 2>"$TMP/cc.err" || rc=$? ;;
+      url)        printf '%s\n' "$code" | env -u XDG_CONFIG_HOME HOME="$CC_HOME" TERM=dumb bash "$SCRIPT" --check-code --url "" \
+                    > "$TMP/cc.out" 2>"$TMP/cc.err" || rc=$? ;;
+      name)       printf '%s\n' "$code" | env -u XDG_CONFIG_HOME HOME="$CC_HOME" TERM=dumb bash "$SCRIPT" --check-code --name "" \
+                    > "$TMP/cc.out" 2>"$TMP/cc.err" || rc=$? ;;
+    esac
+    cat "$TMP/cc.out" "$TMP/cc.err" > "$TMP/doctor.out"
+    if [ "$rc" != "2" ]; then
+      fail_case "$name" "the empty $form form exited $rc, expected 2"; return
+    fi
+    if [ -s "$TMP/cc.out" ]; then
+      fail_case "$name" "the empty $form form still graded the code: $(head -c 120 "$TMP/cc.out")"; return
+    fi
+    if ! grep -qF 'Usage error:' "$TMP/cc.err"; then
+      fail_case "$name" "the empty $form form did not identify itself as a usage error"; return
+    fi
+  done
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# q at the hidden prompt puts the "Stopped here" notice on STDERR: stdout is the
+# verdict and nothing else, on the TTY path exactly as on the piped one, so a
+# script that captured stdout finds it EMPTY after a stop. Proven against the
+# released quit_run itself, lifted and run with stdout and stderr split — no PTY,
+# because the subject is which STREAM the panel takes, and CHECK_CODE=true is the
+# whole of what selects it. The comparison arm (a check that DID change nothing,
+# CHECK_CODE unset) keeps its panel on stdout, so this pins the fork, not just the
+# check-code side.
+# <function-source> <check-code true|false>. When check-code is false the check
+# still changed nothing (SHOW_QR stands in for a --show-code run), so both arms
+# print the SAME "Nothing was changed" panel and the only variable is the stream
+# it takes.
+run_check_code_quit_stdout_isolated() {
+  FUNCS="$1" CC="$2" bash -c '
+eval "$FUNCS"
+# note and say write to stdout in the real artifact; the quit_run under test
+# redirects them as a block, so they must land on stdout here for that redirect
+# to move them. Defined, not lifted — their bodies are not the subject.
+say()  { printf "%s\n" "$*"; }
+note() { printf "  %s\n" "$*"; }
+DOCTOR=false; COMPAT=false; DOCTOR_FILES=false; MENU_HUB=false
+CHECK_CODE="$CC"
+if [ "$CC" = "true" ]; then SHOW_QR=false; else SHOW_QR=true; fi
+interactive_terminal() { return 1; }
+quit_run
+' 1>"$TMP/q.out" 2>"$TMP/q.err"
+}
+
+run_check_code_quit_stdout_case() {
+  local name="check-code-q-at-the-prompt-keeps-stdout-empty" funcs rc
+  funcs=$(extract_funcs quit_run run_changes_nothing)
+  if [ -z "$funcs" ] || ! grep_var "$funcs" -qF 'quit_run()'; then
+    fail_case "$name" "could not extract quit_run from the release artifact"; return
+  fi
+
+  # --check-code: the panel is on stderr, stdout is empty, exit 3.
+  rc=0; run_check_code_quit_stdout_isolated "$funcs" true || rc=$?
+  cat "$TMP/q.out" "$TMP/q.err" > "$TMP/doctor.out"
+  if [ "$rc" != "3" ]; then
+    fail_case "$name" "quit_run under --check-code exited $rc, expected 3"; return
+  fi
+  if [ -s "$TMP/q.out" ]; then
+    fail_case "$name" "quit_run under --check-code wrote to stdout: $(head -c 120 "$TMP/q.out")"; return
+  fi
+  if ! grep -qF 'Nothing was changed' "$TMP/q.err"; then
+    fail_case "$name" "the read-only stop wording did not reach stderr"; return
+  fi
+
+  # A check that changed nothing (CHECK_CODE unset) keeps its panel on stdout —
+  # the behaviour --check-code diverges from, proven so the fork is real.
+  rc=0; run_check_code_quit_stdout_isolated "$funcs" false || rc=$?
+  cat "$TMP/q.out" "$TMP/q.err" >> "$TMP/doctor.out"
+  if ! grep -qF 'Nothing was changed' "$TMP/q.out"; then
+    fail_case "$name" "a non-check-code stop no longer prints its panel on stdout — the fork is miswired"; return
+  fi
+  PASS=$((PASS+1))
+  printf 'SUITE ✓ %s\n' "$name"
+}
+
+# The reason vocabulary is a contract three readers depend on — a gateway author's
+# tests, the manual, and the module header — and it drifts the day one of them
+# grows a category the others do not know. So: every category the module can
+# EMIT is in the manual's table, the manual's table names nothing the module
+# cannot emit, and the count is pinned so a new category forces a decision here.
+run_check_code_reasons_documented_case() {
+  local name="check-code-reasons-are-documented" emitted documented cat missing="" n
+  # Spelled-out classes, not [a-z0-9-]: a category may carry a digit
+  # (malformed-base64), and a bracket range collates by locale — the same trap the
+  # utilities header describes for the script itself.
+  local cc='abcdefghijklmnopqrstuvwxyz0123456789-'
+  emitted=$( { sed -n "s/.*fail(\"\([$cc]*\)\".*/\1/p" "$SRC_DIR/81-check-code.inc.sh"
+               sed -n "s/.*check_code_verdict \([$cc]*\) .*/\1/p" "$SRC_DIR/81-check-code.inc.sh"
+               sed -n "s/.*check_code_url_refuse \"\\\$which\" \([$cc]*\) .*/\1/p" "$SRC_DIR/81-check-code.inc.sh"
+               sed -n "s/.*category=\"\([$cc]*\)\"$/\1/p" "$SRC_DIR/81-check-code.inc.sh"
+             } | sort -u )
+  documented=$(sed -n "s/^| \`\([abcdefghijklmnopqrstuvwxyz][$cc]*\)\` | .*/\1/p" "$HERE/../MANUAL.md" | sort -u)
+  printf -- '--- emitted ---\n%s\n--- documented ---\n%s\n' "$emitted" "$documented" > "$TMP/doctor.out"
+  for cat in $emitted; do
+    case "$documented" in *"$cat"*) ;; *) missing="$missing $cat" ;; esac
+  done
+  if [ -n "$missing" ]; then
+    fail_case "$name" "the module emits reason(s) MANUAL.md does not document:$missing"; return
+  fi
+  for cat in $documented; do
+    case "$emitted" in *"$cat"*) ;; *) missing="$missing $cat" ;; esac
+  done
+  if [ -n "$missing" ]; then
+    fail_case "$name" "MANUAL.md documents reason(s) the module never emits:$missing"; return
+  fi
+  n=$(printf '%s\n' "$emitted" | grep -c .)
+  if [ "$n" != "22" ]; then
+    fail_case "$name" "the module emits $n reasons, expected 22 — a category was added or lost; update the header list, MANUAL.md, and this pin together"; return
   fi
   PASS=$((PASS+1))
   printf 'SUITE ✓ %s\n' "$name"
@@ -3795,7 +4791,7 @@ ARMS
 # reported a pass. Everything else emit_payload reaches is stubbed below.
 EMIT_LIFT="emit_payload pairing_capability_summary build_pairing_payload_json
            b64_nowrap is_quick_tunnel_url explain_setup_code_secrecy
-           gw_loopback_base priv_prefix have"
+           warn_plain_http_in_code gw_loopback_base priv_prefix have"
 run_emit_payload_isolated() {
   FUNCS="$1" FS_URL_IN="$2" FS_CRED_IN="$3" GW_KIND_IN="${4:-custom}" \
   OS_IN="${5:-Darwin}" FS_UNIT_IN="${6:-}" LINGER_IN="${7:-on}" \
@@ -6300,13 +7296,17 @@ URL_USERINFO_HINT="a credential was in that URL"
 # here for the reason the URL grader above is: unstubbed, every emit-code cell
 # would refuse for a reason that is not the modifier under test.
 emit_code_validate() { return 0; }
-for COMMAND in setup check-server check-adapter show-code emit-code list edit forget; do
+for COMMAND in setup check-server check-adapter show-code emit-code check-code list edit forget; do
   for m in $CLI_MODIFIERS; do
     ( CLI_DRY_RUN=false; CLI_REUSE_ONLY=false; CLI_DOCTOR_DEEP=false
       CLI_DOCTOR_FILES=false; CLI_ALLOW_KEYLESS_PUBLIC=false; CLI_MANAGE_JSON=false
       CLI_POSITIONAL=""
       CLI_EMIT_URL=""; CLI_EMIT_MODEL=""; CLI_EMIT_NAME=""; CLI_EMIT_KIND=""
       CLI_EMIT_TRANSPORT=""; CLI_EMIT_FILES_URL=""; CLI_EMIT_KEYLESS=false
+      # What the argument loop would have recorded for this one modifier: the
+      # record cli_modifier_set answers from. The values below are set beside it
+      # for the arms that read a value (a forget id, a URL to grade).
+      CLI_SUPPLIED=" $m "
       case "$m" in
         positional)           CLI_POSITIONAL="https://example.com" ;;
         dry-run)              CLI_DRY_RUN=true ;;
@@ -6366,6 +7366,7 @@ check-server|positional
 check-adapter|positional deep files
 show-code|
 emit-code|url model name kind transport files-url keyless
+check-code|
 list|json
 edit|positional
 forget|positional
@@ -6409,8 +7410,8 @@ forget|positional
   done <<EOF
 $pairs
 EOF
-  if [ "$cells" != "112" ]; then
-    fail_case "$name" "graded $cells cells, expected 112 — a command or a modifier went missing"; return
+  if [ "$cells" != "126" ]; then
+    fail_case "$name" "graded $cells cells, expected 126 — a command or a modifier went missing"; return
   fi
 
   # A name the argument loop cannot set stops the run rather than reading as a
@@ -7839,7 +8840,7 @@ run_help_surface_case() {
   # Written out, not read from the artifact: the point is that a release BUMPED
   # it, and a test that derives the number from the same file it grades can never
   # notice a release that forgot to.
-  if [ "$(TERM=dumb bash "$SCRIPT" --version 2>/dev/null)" != "conduck-connect 0.16.0" ]; then
+  if [ "$(TERM=dumb bash "$SCRIPT" --version 2>/dev/null)" != "conduck-connect 0.17.0" ]; then
     fail_case "$name" "--version did not print the expected public version"; return
   fi
   # The manage surface is public CLI, so --help owes it the same contract as the
@@ -7863,6 +8864,12 @@ run_help_surface_case() {
   if ! grep -qF 'COMMANDS — scriptable' "$TMP/doctor.out" ||
      ! grep -qF 'COMMANDS — need a person at a terminal' "$TMP/doctor.out"; then
     fail_case "$name" "--help stopped separating scriptable commands from interactive ones"; return
+  fi
+  # The offline validator is scriptable and its argv refusal is half its contract;
+  # --help has to name both, or a builder's first try is the refused one.
+  if ! grep -qF -- '--check-code           Grade ONE setup code' "$TMP/doctor.out" ||
+     ! grep -qF -- '--check-code <code> is a usage error' "$TMP/doctor.out"; then
+    fail_case "$name" "--help omitted --check-code or its argv refusal"; return
   fi
   # CI=1 is the one switch that turns a blocking check into a scriptable one, and
   # it was documented nowhere. An agent that cannot find it hangs forever on a
@@ -10638,6 +11645,96 @@ fi
 
 if [ -z "$ONLY" ] || case " $ONLY " in *" emit-code-writes-nothing "*) true ;; *) false ;; esac; then
   run_emit_writes_nothing_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" emit-code-under-bash-x-never-traces-the-key "*) true ;; *) false ;; esac; then
+  run_emit_xtrace_silent_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" emit-code-says-a-plain-http-address-is-unencrypted "*) true ;; *) false ;; esac; then
+  run_emit_plain_http_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" emit-code-mints-a-zone-scoped-ipv6-literal "*) true ;; *) false ;; esac; then
+  run_emit_zone_literal_case
+fi
+
+while IFS= read -r row; do
+  [ -n "$row" ] || continue
+  case "$row" in \#*) continue ;; esac
+  if [ -n "$ONLY" ]; then
+    case " $ONLY " in *" ${row%%|*} "*) ;; *) continue ;; esac
+  fi
+  run_check_code_payload_case "$row"
+done <<EOF
+$CHECK_CODE_PAYLOAD_CASES
+EOF
+
+while IFS= read -r row; do
+  [ -n "$row" ] || continue
+  case "$row" in \#*) continue ;; esac
+  if [ -n "$ONLY" ]; then
+    case " $ONLY " in *" ${row%%|*} "*) ;; *) continue ;; esac
+  fi
+  run_check_code_raw_case "$row"
+done <<EOF
+$CHECK_CODE_RAW_CASES
+EOF
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" check-code-refuses-an-oversized-line-before-decoding "*) true ;; *) false ;; esac; then
+  run_check_code_oversize_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" check-code-refuses-a-number-literal-over-its-bound "*) true ;; *) false ;; esac; then
+  run_check_code_number_literal_bound_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" check-code-drains-an-oversized-line-from-a-shared-pipe "*) true ;; *) false ;; esac; then
+  run_check_code_drains_oversized_line_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" check-code-stops-draining-a-line-that-never-ends "*) true ;; *) false ;; esac; then
+  run_check_code_drain_bound_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" url-text-rule-refuses-a-non-ascii-letter-on-both-sides "*) true ;; *) false ;; esac; then
+  run_url_text_non_ascii_parity_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" check-code-trims-a-crlf-paste "*) true ;; *) false ;; esac; then
+  run_check_code_crlf_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" check-code-with-no-input-gives-no-verdict "*) true ;; *) false ;; esac; then
+  run_check_code_empty_stdin_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" check-code-writes-nothing "*) true ;; *) false ;; esac; then
+  run_check_code_writes_nothing_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" check-code-reads-the-code-at-a-hidden-prompt "*) true ;; *) false ;; esac; then
+  run_check_code_prompt_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" check-code-discards-a-paste-tail-after-the-code "*) true ;; *) false ;; esac; then
+  run_check_code_paste_tail_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" check-code-never-echoes-a-code-from-argv "*) true ;; *) false ;; esac; then
+  run_check_code_argv_never_echoed_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" check-code-refuses-an-empty-argument-or-flag "*) true ;; *) false ;; esac; then
+  run_check_code_empty_argv_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" check-code-q-at-the-prompt-keeps-stdout-empty "*) true ;; *) false ;; esac; then
+  run_check_code_quit_stdout_case
+fi
+
+if [ -z "$ONLY" ] || case " $ONLY " in *" check-code-reasons-are-documented "*) true ;; *) false ;; esac; then
+  run_check_code_reasons_documented_case
 fi
 
 if [ -z "$ONLY" ] || case " $ONLY " in *" direct-setup "*) true ;; *) false ;; esac; then

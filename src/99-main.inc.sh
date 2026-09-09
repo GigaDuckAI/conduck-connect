@@ -182,6 +182,10 @@ refuse_without_a_terminal() { # refuse_without_a_terminal <subject> [reason-line
   note "Reports the setups this machine has already saved, and asks nothing. It is the"
   note "way to find the id that --edit and --forget want."
   say ""
+  say "    bash conduck-connect.sh --check-code < code.txt"
+  note "Grades one setup code offline — no request, no saved state — and never prints"
+  note "it back. One verdict line on stdout; the exit status is the answer."
+  say ""
   say "  From a terminal, to see every change setup would make and make none of them:"
   say "    ${BOLD}bash conduck-connect.sh --setup --dry-run${RESET}"
   exit 4
@@ -435,6 +439,16 @@ dispatch_menu_command() {
     # already chosen), and no banner. It exits on its own status.
     emit-code)
       run_emit_code
+      exit 0
+      ;;
+    # The offline validator, on --emit-code's terms and for its reasons: no
+    # preflight (it opens no socket and mints nothing — python3 is the one tool it
+    # needs, and it names that itself), no banner (stdout is the verdict and nothing
+    # else, so a script can key on its first line), and no menu entry — it grades a
+    # code a gateway BUILDER minted, and the welcome menu is for the operator of the
+    # gateway on this machine. It exits on its own status.
+    check-code)
+      run_check_code
       exit 0
       ;;
     setup)

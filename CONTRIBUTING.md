@@ -75,6 +75,13 @@ Never hand-edit only the generated artifact: CI rejects source/artifact drift.
   matrix, with no external dependencies.
   Run it before every PR; behavioral changes must keep it green and add or
   update cases for what changed.
+- **`bash tests/run-pairing-vectors-suite.sh`** — the pairing-vector conformance
+  suite: proves `--emit-code` and `--check-code` agree with every frozen vector
+  in `tests/fixtures/pairing-vectors.json`, the data form of `PAYLOAD.md`'s
+  *Minting a code for another device*. Hermetic and fast; run it after any
+  change to the payload builder, the validator, the URL helpers, or the fixture
+  — and a vector never gets its expectation from running the minter, because
+  regeneration preserves mistakes.
 - **`bash tests/run-check-adapter-rclone-integration.sh`** — optional, needs `rclone`
   installed. It proves the file-lane freshness check against a real WebDAV
   server; run it by hand when you touch the file lane.
@@ -156,7 +163,12 @@ the two must not drift independently. Open an issue before changing any of them:
   on read, so the two cannot drift independently: accept more than the app and the
   wizard mints a code that imports and then fails, accept less and it refuses an
   address the app is happy with. `tests/run-checks-suite.sh --only
-  plain-http-is-local-only` is the parity fixture;
+  plain-http-is-local-only` is the parity fixture. `--check-code` grades a code
+  with the same helpers and adds exactly ONE tier on top (`url_is_self_only_host`:
+  loopback, the unspecified address, `localhost` in any spelling), refused with
+  its own reason because the app deliberately still imports such a code — keep
+  that tier out of `url_is_local_host`, and keep the reason vocabulary in
+  `src/81-check-code.inc.sh` and `MANUAL.md` in step (the suite asserts it);
 - any current-Apple-app request/body acceptance rule used by
   `--check-server`. This parity is scoped to the directly addressed endpoint:
   diagnostics intentionally do not follow redirects or forward credentials to

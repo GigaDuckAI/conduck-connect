@@ -19,7 +19,10 @@ jobs:
         run: shellcheck --severity=warning conduck-connect.sh scripts/*.sh tests/*.sh
 
       - name: bash syntax (parse-only, never executes the wizard)
-        run: bash -n conduck-connect.sh scripts/*.sh tests/*.sh
+        # bash -n parses only its FIRST file argument — the rest become positional
+        # parameters (measured: `bash -n good.sh bad.sh` exits 0) — so each script
+        # is parsed on its own.
+        run: for f in conduck-connect.sh scripts/*.sh tests/*.sh; do bash -n "$f" || exit 1; done
 
       - name: verify vendored QR encoder (pinned checksum + stdlib-only imports)
         run: bash scripts/verify-vendored-encoder.sh
@@ -50,3 +53,8 @@ jobs:
         run: |
           /bin/bash scripts/build-release.sh --check
           /bin/bash tests/run-checks-suite.sh
+
+      # The frozen pairing vectors (tests/fixtures/pairing-vectors.json): proves
+      # --emit-code and --check-code agree with every one, on both shells.
+      - name: pairing-vector conformance suite
+        run: /bin/bash tests/run-pairing-vectors-suite.sh

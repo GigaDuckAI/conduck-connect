@@ -93,7 +93,13 @@ def main() -> int:
         return 2
 
     timeout = float(sys.argv[1])
-    data = sys.argv[2].encode()
+    # argv cannot carry a NUL byte, and one case has to paste one: with
+    # PTY_INPUT_HEX=1 the input is hex pairs (`od -An -tx1` output, whitespace
+    # ignored) instead of text.
+    if os.environ.get("PTY_INPUT_HEX") == "1":
+        data = bytes.fromhex("".join(sys.argv[2].split()))
+    else:
+        data = sys.argv[2].encode()
     command = sys.argv[3:]
     pid, fd = pty.fork()
     if pid == 0:
@@ -104,6 +110,16 @@ def main() -> int:
     timed_out = False
     fd_open = True
     try:
+        # PTY_WAIT_FOR=<text>: hold the input until the child has printed that
+        # text (or 10 seconds pass), for a prompt that reads the terminal itself
+        # in non-canonical mode — input written before it arms would go through
+        # the canonical line editor instead, which is the very thing such a
+        # prompt exists to avoid (and which caps a line at 1,024 bytes on macOS).
+        marker = os.environ.get("PTY_WAIT_FOR", "").encode()
+        if data and marker:
+            wait_until = time.monotonic() + 10.0
+            while marker not in output and time.monotonic() < wait_until and fd_open:
+                fd_open = drain(fd, output, 0.1)
         if data:
             try:
                 os.write(fd, data)

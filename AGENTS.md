@@ -59,7 +59,7 @@ printed. Reach for it instead of hand-assembling the base64 from `PAYLOAD.md`.
 
 ## What you *can* run
 
-Four commands are fully machine-drivable. All four finish without a person.
+Five commands are fully machine-drivable. All five finish without a person.
 
 ```bash
 # Grade a server that was NOT built for Conduck against the app's wire protocol
@@ -71,6 +71,9 @@ CI=1 CONDUCK_TOKEN="$TOKEN" bash conduck-connect.sh --check-adapter http://127.0
 # Print ONE setup code for a gateway you describe on the command line
 CONDUCK_TOKEN="$TOKEN" bash conduck-connect.sh --emit-code \
   --url https://gw.example.com --name "My adapter" --model my-model
+
+# Grade ONE setup code somebody else minted — offline; the code goes in on stdin
+printf '%s\n' "$CODE" | bash conduck-connect.sh --check-code
 
 # What this machine already has set up, as one JSON object
 bash conduck-connect.sh --list --json
@@ -99,6 +102,23 @@ bash conduck-connect.sh --list --json
   `conduck-setup:v1:…` string, so `$(…)` around it captures a usable value; the
   one warning it prints goes to stderr. **The code carries the gateway key** —
   treat every copy of it, and every log it lands in, as the key itself.
+- **`--check-code` is the whole contract in two channels: stdin in, exit status
+  out.** It reads exactly one line from stdin (whitespace around it trimmed,
+  nothing inside repaired), grades it against every import rule in `PAYLOAD.md`
+  plus stricter rules of its own — first among them, an address only the gateway
+  machine can reach (loopback, `0.0.0.0`/`::`, `localhost` in any spelling) is
+  refused, because a code a gateway mints itself is a code for a phone — and
+  exits **0** with one
+  `valid: …` line on stdout, or **1** with `invalid: <reason>` and one
+  plain-English line. Key on the **first line of stdout** and the exit status;
+  the reason is a fixed kebab-case token from the list in
+  [`MANUAL.md`](MANUAL.md#validate-a-setup-code---check-code). It sends no
+  request, reads no saved state, writes nothing, and never echoes the code, the
+  token, the credential or an address. `CI=1` is irrelevant — there is no
+  question it could ask. **Never pass the code as an argument:**
+  `--check-code <code>` is refused at exit 2, because argv is world-readable via
+  `ps`. A `valid:` verdict says nothing about connectivity or certificate trust;
+  the two checks above are how you prove those.
 - **Both checks send real requests** to the address you give them: real model and
   chat turns that may consume paid quota and land in that server's own history.
   `--check-adapter --files` additionally writes and removes named files in the

@@ -75,6 +75,47 @@ ascii_id_ok() { # ascii_id_ok <id>
 # the connector has to agree, or the wizard happily emits a code the app rejects.
 # Pure Bash — doctor_accept_url calls this before the runtime preflight, so it may
 # not depend on python3/curl existing. The authority ends at the first / ? or #.
+# What a refusal may echo back from argv. A setup code is a key, so a code that
+# lands on the command line by mistake — `--check-code "$code"`, `--check-code=…`,
+# a code where a URL was expected — is NAMED, never quoted: the refusal is already
+# the whole reason it must not be there, and quoting it would put the key in the
+# same shell history and log the refusal exists to keep it out of. The prefix is
+# matched in any spelling of its case (the app takes the code however it is
+# cased, so a shouted `CONDUCK-SETUP:` is still the key), and an address whose
+# authority carries `user:password@` is named the same way. The authority is cut
+# as url_has_userinfo cuts it — the text after the scheme, up to the first `/`,
+# `?` or `#` — with one difference: the scheme is OPTIONAL here, where
+# url_has_userinfo requires one and leaves a scheme-less string to the scheme
+# check. A bare `user:password@host` is exactly the shape a stray positional
+# takes, and no URL guard runs on it before the refusal, so the mask has to read
+# it on its own. And "the scheme" is a `://` with nothing but a scheme's own
+# characters before it: a `://` further along — inside a query, `…?next=https://…`
+# — is not a scheme, and stripping through it would hand the credential back.
+# Leading slashes are skipped before the cut — a scheme-relative `//user:pw@host`
+# would otherwise read as an empty authority and be echoed whole.
+argv_for_display() { # argv_for_display <arg> -> the arg, or a placeholder when it carries a secret
+  local rest="$1" authority
+  case "$1" in
+    *[Cc][Oo][Nn][Dd][Uu][Cc][Kk]-[Ss][Ee][Tt][Uu][Pp]:*) printf '%s' "<a setup code — not shown>"; return 0 ;;
+  esac
+  case "$1" in
+    *://*)
+      # Strip the scheme only when the text before the first :// is one — none of
+      # / ? # @ : in it. Otherwise that :// sits inside the path or the query, and
+      # the authority starts at the very beginning of the argument.
+      case "${1%%://*}" in
+        *[/?#@:]*) ;;
+        *) rest="${1#*://}" ;;
+      esac ;;
+  esac
+  while case "$rest" in /*) true ;; *) false ;; esac; do rest="${rest#/}"; done
+  authority="${rest%%[/?#]*}"
+  case "$authority" in
+    *@*) printf '%s' "<an address with a user:password@ part — not shown>" ;;
+    *)   printf '%s' "$1" ;;
+  esac
+}
+
 url_has_userinfo() { # url_has_userinfo <url> -> 0 when the authority carries user[:pass]@
   case "$1" in *://*) ;; *) return 1 ;; esac   # no scheme, no authority — let the scheme check answer
   local a="${1#*://}"; a="${a%%[/?#]*}"
@@ -317,6 +358,134 @@ url_is_loopback_host() { # url_is_loopback_host <host[:port]> -> 0 for 127.0.0.0
   done
   return 0
 }
+# Does this authority name an address that ONLY the machine asking can reach?
+#
+# The one tier --check-code adds on top of the app's admissibility rule, and it
+# exists for one reason: a gateway that mints its own setup code hands that code to
+# a PHONE. Loopback (127.0.0.0/8, ::1), the unspecified address (0.0.0.0, ::) and
+# the name `localhost` in every spelling (localhost, localhost., *.localhost — RFC
+# 6761 reserves the whole subtree) all resolve to whichever device is asking, so in
+# the phone's hands they name the phone: the code imports cleanly and fails on the
+# first request, with nothing on screen to say why.
+#
+# The APP deliberately still imports such a code — Conduck on the same Mac as its
+# gateway is a legitimate setup, and 127.0.0.1 is its correct address — and the
+# wizard's prompts still accept one. So this is NOT part of url_is_local_host and
+# must never be folded into it: the validator is stricter than the importer by
+# design, and this function is the whole of the difference. Its category name says
+# what it found: address-only-reachable-from-the-gateway-itself.
+#
+# Reuses url_is_loopback_host for the canonical loopback family and adds only what
+# that function does not know — a second copy of the 127/8 arithmetic is how the
+# two drift apart. The names are decided here in Bash; every NUMERIC spelling goes
+# through python3, and that is the one place in this file a helper does, for a
+# reason the pure-Bash siblings do not have. Their job is to predict the platform's
+# verdict, and refusing a spelling they cannot read costs one retype. This tier's
+# job is to CATCH an address in disguise: `2130706433`, `127.1`, `0177.0.0.1`,
+# `0x7f000001`, `[::ffff:127.0.0.1]`, `[0:0:0:0:0:0:0:1]` all reach loopback on the
+# app's own resolver (inet_aton / inet_pton, the grammar reproduced below), so a
+# tier that recognised only `127.0.0.1` would be bypassed by exactly the codes it
+# exists to refuse. Only --check-code calls this, and that command needs python3
+# for the payload anyway; with no python3 a literal falls through to the
+# app-parity verdict, never to a false refusal.
+url_is_self_only_host() { # url_is_self_only_host <host[:port]> -> 0 for loopback, unspecified, or localhost in any spelling
+  url_is_loopback_host "$1" && return 0
+  local h="$1"
+  case "$h" in
+    ''|*@*|*/*|*'?'*|*'#'*|*[[:space:]]*) return 1 ;;
+  esac
+  case "$h" in
+    \[*)
+      case "$h" in \[*\]|\[*\]:*) ;; *) return 1 ;; esac
+      h="${h#\[}"; h="${h%%\]*}"
+      case "$h" in *%*) h="${h%%\%*}" ;; esac
+      [ -n "$h" ] || return 1
+      [ "$h" = "::" ] && return 0            # unspecified — the IPv6 twin of 0.0.0.0
+      case "$h" in *[!0123456789ABCDEFabcdef:.]*) return 1 ;; esac
+      # The literal's verdict IS this function's verdict — returned, not left to
+      # fall through the esac into the host:port arms below.
+      url_self_only_literal "$h"; return $? ;;
+  esac
+  case "$h" in
+    *:*:*) return 1 ;;
+    *:*)   h="${h%%:*}" ;;
+  esac
+  case "$h" in *.) h="${h%.}" ;; esac
+  [ -n "$h" ] || return 1
+  [ "$h" = "0.0.0.0" ] && return 0           # unspecified — binds everything, reaches nothing
+  case "$h" in
+    *.[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]) return 0 ;;   # foo.localhost
+  esac
+  # A name is settled. What is left is a numeric spelling, or nothing this tier
+  # can read: the platform's IPv4 grammar admits digits, dots and a 0x prefix, and
+  # anything outside that set is a hostname the arms above already answered.
+  case "$h" in *[!0123456789ABCDEFabcdefxX.]*) return 1 ;; esac
+  url_self_only_literal "$h"
+}
+
+# The numeric half of url_is_self_only_host: 0 when the literal names loopback or
+# the unspecified address under the platform's OWN address grammar. IPv6 through
+# the standard library, with the IPv4-mapped and IPv4-compatible forms unwrapped
+# the way the app unwraps them; IPv4 through a transcription of inet_aton — one to
+# four parts, each decimal, octal (leading 0) or hex (0x), the last part filling
+# the remaining bytes. It decides self-only-ness and nothing else: a spelling it
+# cannot read is "not recognised", which lands on the app-parity verdict.
+url_self_only_literal() { # url_self_only_literal <literal without brackets, zone or port>
+  printf '%s' "$1" | python3 -c '
+import ipaddress, sys
+lit = sys.stdin.read()
+
+def v4_self(addr):
+    return addr == 0 or (addr >> 24) == 127
+
+def inet_aton(s):
+    parts = s.split(".")
+    if not 1 <= len(parts) <= 4:
+        return None
+    vals = []
+    for p in parts:
+        if p == "" or not all(c in "0123456789abcdefABCDEFxX" for c in p):
+            return None
+        try:
+            if p[:2] in ("0x", "0X"):
+                # Pure hex after ONE prefix: int(…, 16) would take a second 0x that
+                # inet_aton refuses, and read 0x0x7f000001 as loopback.
+                rest = p[2:]
+                if not rest or not all(c in "0123456789abcdefABCDEF" for c in rest): return None
+                v = int(rest, 16)
+            elif p[0] == "0" and len(p) > 1:
+                v = int(p[1:], 8)
+            else:
+                v = int(p, 10)
+        except ValueError:
+            return None
+        vals.append(v)
+    n = len(vals)
+    for v in vals[:-1]:
+        if v > 255: return None
+    if vals[-1] >= 1 << (8 * (5 - n)):
+        return None
+    addr = 0
+    for v in vals[:-1]:
+        addr = (addr << 8) | v
+    return (addr << (8 * (5 - n))) | vals[-1]
+
+if ":" in lit:
+    try:
+        a = ipaddress.IPv6Address(lit)
+    except ValueError:
+        sys.exit(1)
+    n = int(a)
+    if a.ipv4_mapped is not None:
+        sys.exit(0 if v4_self(int(a.ipv4_mapped)) else 1)
+    if n < (1 << 32) and n not in (0, 1):          # IPv4-compatible ::a.b.c.d
+        sys.exit(0 if v4_self(n) else 1)
+    sys.exit(0 if (a.is_loopback or a.is_unspecified) else 1)
+addr = inet_aton(lit)
+sys.exit(0 if (addr is not None and v4_self(addr)) else 1)
+' 2>/dev/null
+}
+
 # The refusal and the caveat, in one place each, because both are said at more than
 # one prompt and two spellings of one fact are two chances to drift. The refusal
 # names the spellings that DO work rather than the rule it is applying — and it
@@ -345,13 +514,17 @@ STATE_DIR="${XDG_CONFIG_HOME:-${HOME:-}/.config}/conduck"
 DRY_RUN=false
 REUSE_ONLY=false
 SHOW_QR=false
+# --check-code's own derived flag, set by validate_cli like SHOW_QR and read by
+# run_changes_nothing: the validator reaches the prompt primitives (its hidden
+# paste prompt), so it reaches quit_run, whose wizard wording is false for it.
+CHECK_CODE=false
 ALLOW_KEYLESS_PUBLIC=false
 DOCTOR=false
 DOCTOR_DEEP=false
 DOCTOR_FILES=false
 COMPAT=false
 CHECK_URL=""
-COMMAND=""         # menu | setup | check-server | check-adapter | show-code | emit-code | list | edit | forget
+COMMAND=""         # menu | setup | check-server | check-adapter | show-code | emit-code | check-code | list | edit | forget
 # --emit-code's inputs. Every one of them arrives on argv EXCEPT the two secrets,
 # which arrive in the environment for the reason there is no --token flag
 # anywhere in this CLI: argv is readable by every process on the host via `ps`.
@@ -398,7 +571,7 @@ MENU_RETURN_STATUS=20
 
 set_command() { # set_command <command>
   if [ -n "$COMMAND" ]; then
-    usage_die "Choose one action only: --setup, --check-server, --check-adapter, --show-code, --emit-code, --list, --edit or --forget."
+    usage_die "Choose one action only: --setup, --check-server, --check-adapter, --show-code, --emit-code, --check-code, --list, --edit or --forget."
   fi
   COMMAND="$1"
 }
@@ -410,7 +583,7 @@ set_command() { # set_command <command>
 # command a stranger types to decide whether to keep going, and it has to open
 # with a synopsis, fit near a screen, and end with somewhere else to look.
 #
-# The COMMANDS split is load-bearing, not cosmetic: three of the eight commands are
+# The COMMANDS split is load-bearing, not cosmetic: five of the ten commands are
 # fully machine-drivable and five are not, and nothing else in the project says
 # which. --setup ends in a QR code a person scans with a phone, so no amount of
 # scripting finishes it — an agent that learns this here stops trying.
@@ -419,8 +592,8 @@ print_help() {
   say ""
   say "SYNOPSIS"
   say "  bash conduck-connect.sh [--setup | --check-server [url] | --check-adapter [url]"
-  say "                          | --emit-code --url <u> | --show-code | --list [--json]"
-  say "                          | --edit [id] | --forget <id>] [options]"
+  say "                          | --emit-code --url <u> | --check-code | --show-code"
+  say "                          | --list [--json] | --edit [id] | --forget <id>] [options]"
   say ""
   say "COMMANDS — scriptable (pass the url, set CI=1; no terminal needed)"
   say "  --check-server [url]   Grade software NOT built for Conduck against the app's core"
@@ -448,6 +621,17 @@ print_help() {
   say "                         tailscale|funnel|cloudflare|public (default public),"
   say "                         --files-url <u> with CONDUCK_FILES_PASS for a file lane."
   say "                         The code carries your key: treat every copy as the key."
+  say "  --check-code           Grade ONE setup code — read from stdin as one line, or"
+  say "                         pasted at a hidden prompt — against the rules the app"
+  say "                         applies on import, plus one for a code a gateway mints"
+  say "                         itself: an address only that machine can reach (loopback,"
+  say "                         0.0.0.0, localhost) is refused. Offline: no request, no"
+  say "                         saved state, and it never prints the code or a key back."
+  say "                         Prints \"valid: …\" (exit 0), or \"invalid: <reason>\" and"
+  say "                         one line saying why (exit 1). The code is NEVER an"
+  say "                         argument — argv is world-readable via ps — so"
+  say "                         --check-code <code> is a usage error (exit 2)."
+  say "                         Connectivity and certificate trust stay unchecked."
   say ""
   say "COMMANDS — need a person at a terminal"
   say "  (no command)           Welcome menu: pick one of the actions below."
@@ -507,7 +691,7 @@ print_help() {
   say ""
   say "EXIT STATUS"
   say "  0  requested action succeeded (or a check passed)"
-  say "  1  setup/runtime failure, or a completed check failed"
+  say "  1  setup/runtime failure, or a completed check failed (--check-code: the code is invalid)"
   say "  2  command-line usage error (unknown/retired flag, invalid combination or URL)"
   say "  3  stopped by the operator before completion (q at a prompt, or Back out of a run)"
   say "  4  this action requires an interactive terminal"
@@ -519,6 +703,7 @@ print_help() {
   say "  CI=1 CONDUCK_TOKEN=… bash conduck-connect.sh --check-adapter https://ai.example.com"
   say "  CONDUCK_TOKEN=… bash conduck-connect.sh --emit-code --url https://ai.example.com \\"
   say "      --name 'My adapter' --model my-model   # one setup code on stdout, nothing else"
+  say "  bash conduck-connect.sh --check-code < code.txt   # offline: valid, or invalid: <reason>"
   say "  bash conduck-connect.sh --list              # what this machine already has set up"
   say "  bash conduck-connect.sh --edit my-gateway   # the quick tunnel handed out a new"
   say "                                              # address overnight: give this one setup"
@@ -553,6 +738,17 @@ esac
 # never be read as one.
 CLI_PENDING_OPT=""
 
+# What argv SUPPLIED, modifier by modifier, recorded as each word is read: the one
+# record cli_modifier_set answers from. A value is not that record — `--url ""`,
+# `--name ""` and a bare "" positional all supply a modifier with an EMPTY value,
+# and a command that takes none of them has to refuse each at exit 2 like any
+# other stray flag, which a test on the value's emptiness can never do. Argv-owned
+# like the CLI_ captures below: validate_cli reads it on every pass through the
+# hub and never writes it.
+CLI_SUPPLIED=" "
+cli_note_supplied() { CLI_SUPPLIED="$CLI_SUPPLIED$1 "; }   # cli_note_supplied <modifier>
+cli_supplied() { case "$CLI_SUPPLIED" in *" $1 "*) return 0 ;; esac; return 1; }   # cli_supplied <modifier>
+
 for arg in "$@"; do
   # The value half of a `--flag value` pair, claimed before anything else looks
   # at this word: without that, `--name --setup` would silently start a wizard.
@@ -561,7 +757,7 @@ for arg in "$@"; do
     # here beats letting `--url --model gpt` fail three screens later as an
     # unusable address, which is what it would otherwise look like.
     case "$arg" in
-      -*) usage_die "--$CLI_PENDING_OPT needs a value, and '$arg' looks like another option (try --help)." ;;
+      -*) usage_die "--$CLI_PENDING_OPT needs a value, and '$(argv_for_display "$arg")' looks like another option (try --help)." ;;
     esac
     case "$CLI_PENDING_OPT" in
       url)       EMIT_URL="$arg" ;;
@@ -572,6 +768,7 @@ for arg in "$@"; do
       files-url) EMIT_FILES_URL="$arg" ;;
       *) die "Internal error: unknown pending option '$CLI_PENDING_OPT'." ;;
     esac
+    cli_note_supplied "$CLI_PENDING_OPT"
     CLI_PENDING_OPT=""
     continue
   fi
@@ -581,23 +778,26 @@ for arg in "$@"; do
     --check-adapter) set_command "check-adapter" ;;
     --show-code)     set_command "show-code" ;;
     --emit-code)     set_command "emit-code" ;;
+    # The offline validator. It takes its code on stdin or at a hidden prompt and
+    # NEVER as the positional — validate_cli refuses one with the reason.
+    --check-code)    set_command "check-code" ;;
     # The six value-taking options, all of them --emit-code's. validate_cli
     # refuses every one of them on any other command.
     --url|--model|--name|--kind|--transport|--files-url)
       CLI_PENDING_OPT="${arg#--}" ;;
-    --keyless)  EMIT_KEYLESS=true ;;
+    --keyless)  EMIT_KEYLESS=true; cli_note_supplied keyless ;;
     # The three manage commands. Their optional/required id arrives through the
     # same single positional slot the checks use for a URL — see CLI_POSITIONAL
     # below, and validate_cli, which is where a positional gets its meaning.
     --list)          set_command "list" ;;
     --edit)          set_command "edit" ;;
     --forget)        set_command "forget" ;;
-    --json)     CLI_MANAGE_JSON=true ;;
-    --dry-run)  DRY_RUN=true ;;
-    --reuse-only) REUSE_ONLY=true ;;
-    --allow-keyless-public) ALLOW_KEYLESS_PUBLIC=true ;;
-    --deep)     DOCTOR_DEEP=true ;;
-    --files)    DOCTOR_FILES=true ;;
+    --json)     CLI_MANAGE_JSON=true; cli_note_supplied json ;;
+    --dry-run)  DRY_RUN=true; cli_note_supplied dry-run ;;
+    --reuse-only) REUSE_ONLY=true; cli_note_supplied reuse-only ;;
+    --allow-keyless-public) ALLOW_KEYLESS_PUBLIC=true; cli_note_supplied allow-keyless-public ;;
+    --deep)     DOCTOR_DEEP=true; cli_note_supplied deep ;;
+    --files)    DOCTOR_FILES=true; cli_note_supplied files ;;
     --version)
       [ "$CLI_ARG_COUNT" = "1" ] || usage_die "--version must be used by itself."
       say "conduck-connect $VERSION"; exit 0 ;;
@@ -623,9 +823,9 @@ for arg in "$@"; do
     --show-qr)  usage_die "--show-qr is now --show-code (try --help)." ;;
     --openclaw|--hermes)
       usage_die "$arg is gone — run --setup and pick your gateway from the list (try --help)." ;;
-    -*) usage_die "Unknown argument: $arg (try --help)" ;;
-    *)  if [ -z "$CHECK_URL" ]; then CHECK_URL="$arg"
-        else usage_die "Unknown argument: $arg (try --help)"; fi ;;
+    -*) usage_die "Unknown argument: $(argv_for_display "$arg") (try --help)" ;;
+    *)  if ! cli_supplied positional; then CHECK_URL="$arg"; cli_note_supplied positional
+        else usage_die "Unknown argument: $(argv_for_display "$arg") (try --help)"; fi ;;
   esac
 done
 # argv ended on a value flag with nothing after it. Caught here rather than left
@@ -637,7 +837,7 @@ if [ -z "$COMMAND" ]; then
   if [ "$CLI_ARG_COUNT" = "0" ]; then
     COMMAND="menu"
   else
-    usage_die "Choose an action: --setup, --check-server, --check-adapter, --show-code, --emit-code, --list, --edit or --forget (try --help)."
+    usage_die "Choose an action: --setup, --check-server, --check-adapter, --show-code, --emit-code, --check-code, --list, --edit or --forget (try --help)."
   fi
 fi
 
@@ -914,24 +1114,19 @@ CLI_EMIT_KEYLESS=$EMIT_KEYLESS
 # it, then the modifiers in the order the arms have always met them.
 CLI_MODIFIERS="positional dry-run reuse-only deep files allow-keyless-public json url model name kind transport files-url keyless"
 
-# Did argv set this modifier? The ONLY reader of the flag globals, so a modifier
-# renamed in the argument loop breaks here rather than in seven command arms.
+# Did argv supply this modifier? Answered from CLI_SUPPLIED — the argument loop's
+# own record of what it read — and never from a value, because `--url ""` and a
+# bare "" positional are supplied modifiers with empty values, and a test on the
+# value would let a command that takes neither carry them in silence. The ONLY
+# reader of that record, so a modifier renamed in the argument loop breaks here
+# rather than in seven command arms.
 cli_modifier_set() { # cli_modifier_set <modifier>
   case "$1" in
-    positional)           [ -n "$CHECK_URL" ] ;;
-    dry-run)              $DRY_RUN ;;
-    reuse-only)           $REUSE_ONLY ;;
-    deep)                 $DOCTOR_DEEP ;;
-    files)                $DOCTOR_FILES ;;
-    allow-keyless-public) $ALLOW_KEYLESS_PUBLIC ;;
-    json)                 $MANAGE_JSON ;;
-    url)                  [ -n "$EMIT_URL" ] ;;
-    model)                [ -n "$EMIT_MODEL" ] ;;
-    name)                 [ -n "$EMIT_NAME" ] ;;
-    kind)                 [ -n "$EMIT_KIND" ] ;;
-    transport)            [ -n "$EMIT_TRANSPORT" ] ;;
-    files-url)            [ -n "$EMIT_FILES_URL" ] ;;
-    keyless)              $EMIT_KEYLESS ;;
+    positional|dry-run|reuse-only|deep|files|allow-keyless-public|json|url|model|name|kind|transport|files-url|keyless)
+      # Inline rather than cli_supplied, so a harness that lifts this function
+      # alone (the CLI matrix does) needs nothing but CLI_SUPPLIED beside it.
+      case "${CLI_SUPPLIED:-}" in *" $1 "*) return 0 ;; esac
+      return 1 ;;
     # An accept list naming a modifier the argument loop cannot set is a typo, and
     # a typo in an accept list reads as a silent permission — the exact failure this
     # table exists to end. It stops the run instead.
@@ -948,6 +1143,10 @@ cli_modifier_refusal() { # cli_modifier_refusal <modifier> -> the sentence for $
     positional)
       case "$COMMAND" in
         list) printf '%s' "--list takes no id — it lists every saved setup. Use --edit <id> or --forget <id> to act on one." ;;
+        # The same posture as CONDUCK_TOKEN: the code IS the key, and argv is
+        # readable by every process on the host via ps. Said in full here, because
+        # `--check-code <code>` is the first thing a builder types.
+        check-code) printf '%s' "--check-code takes no argument: a setup code on the command line is world-readable by every process on this host via ps — the same reason there is no --token flag. Pipe it on stdin instead (bash conduck-connect.sh --check-code < code.txt), or run it at a terminal and paste it at the hidden prompt." ;;
         *)    printf '%s' "A URL argument only works with --check-server or --check-adapter." ;;
       esac ;;
     dry-run)
@@ -1034,8 +1233,8 @@ cli_accept_only() { # cli_accept_only [modifier…]
 #
 # Nothing there may be reset to a hardcoded constant for the same reason the CLI_
 # captures exist: the reset restores what the operator TYPED, and only the three
-# derived-from-$COMMAND flags — DOCTOR, COMPAT, SHOW_QR — have no argv spelling of
-# their own and so can be reset to false.
+# derived-from-$COMMAND flags — DOCTOR, COMPAT, SHOW_QR, CHECK_CODE — have no argv
+# spelling of their own and so can be reset to false.
 #
 # The arms themselves are one `cli_accept_only` call each, naming what the command
 # takes. Together the two halves are the whole contract: the reset block decides
@@ -1045,7 +1244,7 @@ cli_accept_only() { # cli_accept_only [modifier…]
 # point. Those sentences are the promise; before this shape they were a promise
 # four commands quietly broke.
 validate_cli() {
-  DOCTOR=false; COMPAT=false; SHOW_QR=false
+  DOCTOR=false; COMPAT=false; SHOW_QR=false; CHECK_CODE=false
   DRY_RUN=$CLI_DRY_RUN; REUSE_ONLY=$CLI_REUSE_ONLY
   DOCTOR_DEEP=$CLI_DOCTOR_DEEP; DOCTOR_FILES=$CLI_DOCTOR_FILES
   ALLOW_KEYLESS_PUBLIC=$CLI_ALLOW_KEYLESS_PUBLIC
@@ -1077,7 +1276,7 @@ validate_cli() {
         # The userinfo case gets its own message, and deliberately does NOT echo
         # the URL back: the rejected value contains the password.
         url_has_userinfo "$CHECK_URL" && usage_die "$URL_USERINFO_HINT"
-        usage_die "Can't test '$CHECK_URL' — use https://… (or http:// toward an address on your own network for a local test)."
+        usage_die "Can't test '$(argv_for_display "$CHECK_URL")' — use https://… (or http:// toward an address on your own network for a local test)."
       fi
       cli_accept_only positional
       REUSE_ONLY=true
@@ -1088,7 +1287,7 @@ validate_cli() {
         # The userinfo case gets its own message, and deliberately does NOT echo
         # the URL back: the rejected value contains the password.
         url_has_userinfo "$CHECK_URL" && usage_die "$URL_USERINFO_HINT"
-        usage_die "Can't test '$CHECK_URL' — use https://… (or http:// toward an address on your own network for a local test)."
+        usage_die "Can't test '$(argv_for_display "$CHECK_URL")' — use https://… (or http:// toward an address on your own network for a local test)."
       fi
       cli_accept_only positional deep files
       REUSE_ONLY=true
@@ -1105,6 +1304,16 @@ validate_cli() {
     emit-code)
       cli_accept_only url model name kind transport files-url keyless
       emit_code_validate
+      REUSE_ONLY=true
+      ;;
+    # --check-code grades ONE code read from stdin or a hidden prompt, sends no
+    # request and reads no saved state. It takes no modifier and no positional —
+    # a code on argv is refused with the reason cli_modifier_refusal spells out.
+    # Marked reuse-only for --emit-code's reason: structurally unable to change
+    # anything on this host, whatever shared helper it ever reaches.
+    check-code)
+      CHECK_CODE=true
+      cli_accept_only
       REUSE_ONLY=true
       ;;
     # The three manage commands. --list is the scriptable one and is a pure read:
@@ -1164,8 +1373,8 @@ explain_prompt() { # explain_prompt [action-id | help-function]
 
 # Is the command this run is executing one that cannot have changed anything?
 #
-# The three read-only commands — --check-server, --check-adapter and --show-code —
-# reach every prompt primitive the wizard does, so they reach quit_run too, and the
+# The four read-only commands — --check-server, --check-adapter, --show-code and
+# --check-code — reach prompt primitives the wizard does, so they reach quit_run too, and the
 # wizard's "here is what stays in place" wording is a false alarm in every word of it
 # there. Telling somebody who stopped a DIAGNOSTIC that their run may have left
 # config edits, restarts and services behind sends them hunting through a machine
@@ -1189,6 +1398,7 @@ run_changes_nothing() {
   [ "${DOCTOR:-false}" = "true" ] && return 0
   [ "${COMPAT:-false}" = "true" ] && return 0
   [ "${SHOW_QR:-false}" = "true" ] && return 0
+  [ "${CHECK_CODE:-false}" = "true" ] && return 0
   return 1
 }
 
@@ -1204,31 +1414,40 @@ run_changes_nothing() {
 # say the one thing the header promises and no user is ever told: coming back
 # costs nothing, because every step detects what is already done.
 quit_run() {
-  local reply
-  say ""
-  if run_changes_nothing; then
-    note "Stopped here. Nothing was changed — this command edits no configuration, starts"
-    note "or stops no service, and publishes nothing."
-    # The one exception, and it is the operator's own shared folder rather than any
-    # configuration: --files writes probe files. It is named here because the removal
-    # runs from an EXIT trap that fires AFTER this screen (doctor_on_exit →
-    # doctor_files_cleanup_backstop), and the sentence is written to stay true whether
-    # or not that trap finds anything left to report. Compared as a string with a
-    # default for the same harness reason run_changes_nothing is.
-    if [ "${DOCTOR_FILES:-false}" = "true" ]; then
-      note "--files writes small conduck-check-* probe files to your shared folder and removes"
-      note "them again; if this run stopped between the two, their names are printed below."
+  local reply out=1
+  # --check-code's stdout is the verdict and nothing else, on the TTY path exactly
+  # as on the piped one — so for that command the stop notice goes to stderr,
+  # beside the prompt it interrupted, and a captured stdout stays empty. Compared
+  # as a string with a default for the harness reason run_changes_nothing gives.
+  # (The closing brace of the block below is indented on purpose: the harnesses
+  # that lift this function cut it at the first line that BEGINS with a brace.)
+  [ "${CHECK_CODE:-false}" = "true" ] && out=2
+  {
+    say ""
+    if run_changes_nothing; then
+      note "Stopped here. Nothing was changed — this command edits no configuration, starts"
+      note "or stops no service, and publishes nothing."
+      # The one exception, and it is the operator's own shared folder rather than any
+      # configuration: --files writes probe files. It is named here because the removal
+      # runs from an EXIT trap that fires AFTER this screen (doctor_on_exit →
+      # doctor_files_cleanup_backstop), and the sentence is written to stay true whether
+      # or not that trap finds anything left to report. Compared as a string with a
+      # default for the same harness reason run_changes_nothing is.
+      if [ "${DOCTOR_FILES:-false}" = "true" ]; then
+        note "--files writes small conduck-check-* probe files to your shared folder and removes"
+        note "them again; if this run stopped between the two, their names are printed below."
+      fi
+      note "Re-run it any time; it saves nothing between runs, so it simply starts over."
+    else
+      note "Stopped here. No further setup actions will run."
+      note "This does not undo changes you already approved: config edits, restarts,"
+      note "services, folders, and commands stay in place."
+      note "If this run applied a tracked Tailscale exposure, its exact undo commands"
+      note "are printed below and kept for the next run. A Cloudflare or reverse-proxy"
+      note "command you ran remains yours to undo."
+      note "Re-run me any time; every step detects what's already done and reuses it."
     fi
-    note "Re-run it any time; it saves nothing between runs, so it simply starts over."
-  else
-    note "Stopped here. No further setup actions will run."
-    note "This does not undo changes you already approved: config edits, restarts,"
-    note "services, folders, and commands stay in place."
-    note "If this run applied a tracked Tailscale exposure, its exact undo commands"
-    note "are printed below and kept for the next run. A Cloudflare or reverse-proxy"
-    note "command you ran remains yours to undo."
-    note "Re-run me any time; every step detects what's already done and reuses it."
-  fi
+  } >&"$out"
   # Offered only to a run that CAME from the menu — see MENU_HUB. The default is
   # still to stop: somebody who typed q wants out, and making them type it twice
   # would be a worse trade than one extra line for the person who mis-stepped.

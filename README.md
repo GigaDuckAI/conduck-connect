@@ -113,6 +113,7 @@ The setup code is a credential, not a receipt. It contains the gateway token and
 | `bash conduck-connect.sh --check-adapter [url]` | Check software implementing the Conduck adapter contract |
 | `bash conduck-connect.sh --list` | Show saved setups and file-server state without printing secrets |
 | `CONDUCK_TOKEN=… bash conduck-connect.sh --emit-code --url <url>` | Print one setup code and nothing else — no terminal, no saved setup, no requests |
+| `bash conduck-connect.sh --check-code < code.txt` | Grade one setup code offline — `valid:` or `invalid: <reason>` on stdout, exit status as the verdict; never echoes the code |
 | `bash conduck-connect.sh --edit [id]` | Change one field and reverify what it affects |
 | `bash conduck-connect.sh --forget <id>` | Remove one setup after you confirm by typing its id |
 | `bash conduck-connect.sh --help` | Show every command, option, environment variable, and exit status |
@@ -147,7 +148,7 @@ For an unattended check, add `CI=1`. Without it, a passing check in an interacti
 - `python3`
 - `openssl`
 
-Interactive setup needs a real terminal and ends with a QR code a person scans. There is intentionally no unattended answer file or `--yes` flag for the wizard. Fully machine-driven operations are the documented checks, `--list --json`, and `--emit-code` — which mints a setup code from what you pass it, without reading saved state or sending a request.
+Interactive setup needs a real terminal and ends with a QR code a person scans. There is intentionally no unattended answer file or `--yes` flag for the wizard. Fully machine-driven operations are the documented checks, `--list --json`, `--emit-code` — which mints a setup code from what you pass it, without reading saved state or sending a request — and `--check-code`, which grades a setup code somebody else minted, offline, and never echoes it.
 
 Conduck accepts an `https://` gateway address whose certificate the Apple device already trusts — or a plain `http://` one when the address is a local-network one nothing outside can reach, which is how a server such as Ollama answers by default. A domain name over plain `http://` is refused however private the machine behind it is, and so is a bare one-word name such as `nas`: Apple decides that from the address before it connects, so the wizard refuses it too rather than mint a code that would fail on the phone. An IP address, or the same machine's `.local` name, is the spelling that works. The wizard explains the supported routes; the [full manual](MANUAL.md#reaching-your-gateway) covers Tailscale, Tailscale Funnel, Cloudflare Tunnel, reverse proxies, existing HTTPS, and the local-network case.
 
@@ -178,13 +179,15 @@ The QR and paste string contain the same reusable credential:
 conduck-setup:v1:<base64(JSON)>
 ```
 
-It remains valid until you rotate the secrets it carries. The complete format and compatibility rules are in [PAYLOAD.md](PAYLOAD.md); the handling requirements are in [SECURITY.md](SECURITY.md#the-setup-code-is-a-secret).
+It remains valid until you rotate the secrets it carries. The complete format and compatibility rules are in [PAYLOAD.md](PAYLOAD.md); the handling requirements are in [SECURITY.md](SECURITY.md#the-setup-code-is-a-secret). A gateway that mints the code natively, for a phone, follows the stricter rules in [Minting a code for another device](PAYLOAD.md#minting-a-code-for-another-device), which also names the frozen vectors (`tests/fixtures/pairing-vectors.json`) and what conformance means.
+
+A gateway that mints this code itself can prove it before handing it to a phone: `bash conduck-connect.sh --check-code < code.txt` grades one code offline against every import rule plus a few stricter ones of its own — an address only the gateway machine can reach is refused, first among them — and answers `valid:` or `invalid: <reason>`. The reason list and the exact contract are in the [manual](MANUAL.md#validate-a-setup-code---check-code).
 
 ## For contributors
 
 The maintainable source is the numbered modules under [`src/`](src/), concatenated in `src/manifest.txt` order into the generated `conduck-connect.sh` artifact. Edit a module, never the root script. CI rejects drift between them.
 
-**Release boundary.** The Quick start downloads the latest published release, not `main`. This checkout's source is at `v0.16.0`. The [releases page](https://github.com/gigaduckai/conduck-connect/releases) is the authority on what users can download.
+**Release boundary.** The Quick start downloads the latest published release, not `main`. This checkout's source is at `v0.17.0`. The [releases page](https://github.com/gigaduckai/conduck-connect/releases) is the authority on what users can download.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) before changing the tool.
 

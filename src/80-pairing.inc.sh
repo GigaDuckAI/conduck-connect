@@ -138,7 +138,10 @@ PY
 #     exposure exists — a minter that verified would be unusable at the one
 #     moment it is wanted, and --check-adapter is the command that verifies;
 #   * it prints no QR. A QR is for a person holding a phone; this output is for a
-#     pipe, and the text form is the same secret in the same v1 wrapping.
+#     pipe, and the text form is the same secret in the same v1 wrapping;
+#   * it never traces the key. bash's own xtrace is off from the moment
+#     CONDUCK_TOKEN is read until the code has been printed, as in --check-code,
+#     so `bash -x` shows the dispatch and never the key, the password or the code.
 #
 # It reuses build_pairing_payload_json and b64_nowrap rather than assembling
 # anything of its own, so a code from here and a code from --setup are the same
@@ -149,48 +152,203 @@ PY
 # is no --token flag anywhere in this CLI: argv is readable by every process on
 # the host through `ps`.
 
-# Grade one free-form display string EXACTLY as the app grades it on import, and
-# hand back the trimmed form the app will actually keep. The app rejects the WHOLE
+# The app's own caps on the two free-form display strings, named where both the
+# minter and the validator read them. Both live in PairingPayload (maxNameLength,
+# maxModelLength); a cap that moves there moves here, in one place.
+PAYLOAD_NAME_MAX_SCALARS=120
+PAYLOAD_MODEL_MAX_SCALARS=200
+
+# The app's display-text rule as python source, in ONE place, because two commands
+# apply it — --emit-code before it mints a name or a model id, --check-code on a code
+# somebody else minted — and two copies of a character table are two tables that
+# drift. Each runs it with exec() and calls grade_display_text.
+#
+# It grades one free-form display string EXACTLY as the app grades it on import, and
+# hands back the trimmed form the app will actually keep. The app rejects the WHOLE
 # payload — not the offending field — when a name or a model id is over its cap or
 # carries a scalar that can spoof or corrupt rendered text, so a code minted around
 # one of those imports and dies with nothing on screen to explain it. Mirror of the
-# app's PairingPayload.sanitizedDisplayText + isDisplayHostile, including the caps.
+# app's PairingPayload.sanitizedDisplayText + isDisplayHostile.
 #
-# The trim mirrors Swift's .whitespacesAndNewlines, spelled out rather than left to
-# python's str.strip(): str.strip() ALSO eats the C0 file/group/record separators,
-# which the app does not trim and then refuses — so borrowing it would accept a name
-# the app rejects, the exact failure this function exists to stop.
-#
-# Echoes "<verdict> <detail>": "ok <trimmed-text>", "long <scalar-count>" or
-# "hostile U+XXXX". Echoes NOTHING when python3 is missing, and the caller then
-# leaves the value exactly as typed — this runs at validate_cli time, before the
-# runtime preflight, so a missing interpreter must never turn into an exit-2 command
-# misuse (the same rule doctor_accept_url keeps by staying pure Bash). run_emit_code
-# names the missing python3 as an exit-1 runtime failure moments later.
-emit_display_text_grade() { # emit_display_text_grade <text> <max-scalars>
-  EMIT_DT_TEXT="$1" EMIT_DT_MAX="$2" python3 - <<'PY' 2>/dev/null
+# The trim, payload_trim, mirrors Foundation's .whitespacesAndNewlines as measured
+# on Apple platforms — TAB, the newline family (LF VT FF CR, NEL, LINE/PARAGRAPH
+# SEPARATOR), general category Zs, and ZERO WIDTH SPACE (U+200B), which Foundation
+# still trims although Unicode reclassified it out of Zs — spelled out rather than
+# left to python's str.strip(): str.strip() ALSO eats the C0 file/group/record
+# separators, which the app does not trim and then refuses, so borrowing it would
+# accept a name the app rejects, the exact failure this rule exists to stop. The
+# same trim is what the app applies to a pasted code, so --check-code trims its
+# input with it too. len() over a str counts code points, which is the app's own
+# unit (unicodeScalars). The denylist is C0 + DEL + C1, LRM/RLM, LS/PS, and the
+# bidi embed/override/isolate family. grade_display_text returns "ok <trimmed>",
+# "long <scalar-count>" or "hostile U+XXXX".
+# (Single-quoted for bash, so the source carries no apostrophe — keep it that way.)
+PAYLOAD_DISPLAY_TEXT_PY='
+PAYLOAD_WHITESPACE = "".join(chr(c) for c in
+                             (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680,
+                              0x200B, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000)) \
+                     + "".join(chr(c) for c in range(0x2000, 0x200B))
+
+def payload_trim(text):
+    return text.strip(PAYLOAD_WHITESPACE)
+
+def grade_display_text(text, cap):
+    text = payload_trim(text)
+    if len(text) > cap:
+        return "long %d" % len(text)
+    for ch in text:
+        o = ord(ch)
+        if (o <= 0x1F or o == 0x7F or 0x80 <= o <= 0x9F
+                or o in (0x200E, 0x200F, 0x2028, 0x2029)
+                or 0x202A <= o <= 0x202E or 0x2066 <= o <= 0x2069):
+            return "hostile U+%04X" % o
+    return "ok " + text
+'
+
+# The URL-TEXT rule both minting commands apply — "an address is one unbroken line
+# of visible ASCII text" — as python source, in ONE place, for a reason the
+# display-text rule above does not have: the shell's own character classes read
+# differently from locale to locale. Under LC_ALL=C, `[[:space:][:cntrl:]]` is the
+# ASCII set and a ZERO WIDTH SPACE (U+200B) passes it; under a UTF-8 locale on
+# macOS the same pattern refuses it. --emit-code and --check-code run in whatever
+# locale their caller has — a cron job, a container, a CI runner is usually C —
+# and a rule that changed with the locale would let --emit-code mint a code
+# --check-code then calls invalid, which is the one outcome this file exists to
+# rule out. The rule is a fixed byte range and not python's own printable class
+# (str.isprintable) for the same reason one step further out: that class answers
+# from the Unicode database of the interpreter BUILD, so a scalar assigned in a
+# newer Unicode version is printable to a current python3 and unassigned — refused
+# — to the one macOS ships, and --emit-code on the first could mint a code
+# --check-code on the second refuses. 0x21-0x7E is the same set under every
+# interpreter, every locale and every Unicode version: no space, no control, no
+# DEL, nothing outside ASCII. Stricter than the app's URL parser, which
+# percent-encodes a space and reads a non-ASCII label: the safe direction for two
+# tools that can only refuse.
+# (Single-quoted for bash, so the source carries no apostrophe — keep it that way.)
+PAIRING_URL_TEXT_PY='
+def url_text_ok(s):
+    return s != "" and all(0x21 <= ord(c) <= 0x7E for c in s)
+'
+
+# The shell face of the rule above, for the two --emit-code screens and for
+# pairing_url_shape_ok. Fails OPEN without python3, for url_bracketed_literal_ok's
+# reason: this runs at validate_cli time, before the runtime preflight, and both
+# commands name the missing interpreter as the exit-1 runtime failure it is moments
+# later — nothing is minted or graded without it. The value rides the environment,
+# never a here-document (bash 3.2 spools those to disk).
+pairing_url_text_ok() { # pairing_url_text_ok <url> -> 1 for empty text, or text carrying anything outside visible ASCII (0x21-0x7E)
+  [ -n "$1" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 0
+  PAIRING_URL_TEXT="$1" PAIRING_URL_TEXT_PY="$PAIRING_URL_TEXT_PY" python3 -c '
 import os, sys
-text = os.environ["EMIT_DT_TEXT"]
-cap = int(os.environ["EMIT_DT_MAX"])
-# Swift's CharacterSet.whitespacesAndNewlines: TAB, the newline family (LF VT FF CR,
-# NEL, LINE/PARAGRAPH SEPARATOR) and general category Zs.
-ws = "".join(chr(c) for c in
-             (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680,
-              0x2028, 0x2029, 0x202F, 0x205F, 0x3000)) \
-     + "".join(chr(c) for c in range(0x2000, 0x200B))
-text = text.strip(ws)
-# len() over a str counts code points, which is the app's own unit (unicodeScalars).
-if len(text) > cap:
-    sys.stdout.write("long %d" % len(text))
-    raise SystemExit(0)
-for ch in text:
-    o = ord(ch)
-    if (o <= 0x1F or o == 0x7F or 0x80 <= o <= 0x9F          # C0 + DEL + C1
-            or o in (0x200E, 0x200F, 0x2028, 0x2029)         # LRM/RLM, LS/PS
-            or 0x202A <= o <= 0x202E or 0x2066 <= o <= 0x2069):  # bidi embed/override/isolate
-        sys.stdout.write("hostile U+%04X" % o)
-        raise SystemExit(0)
-sys.stdout.write("ok " + text)
+exec(os.environ["PAIRING_URL_TEXT_PY"])
+sys.exit(0 if url_text_ok(os.environ["PAIRING_URL_TEXT"]) else 1)
+' 2>/dev/null
+}
+
+# The address grammar BOTH minting commands hold a URL to, in one place: --emit-code
+# before it mints, --check-code on a code somebody else minted. It has to be one
+# call, because the two disagreeing is the one outcome this file cannot afford — a
+# code this tool printed and this tool then called invalid tells a builder nothing.
+# doctor_accept_url settles scheme, userinfo and reachability first; this settles
+# the SHAPE, on both schemes alike: one unbroken line of visible ASCII text
+# (pairing_url_text_ok — python, so the answer does not change with the locale,
+# and a byte range, so it does not change with the Unicode tables either),
+# and an authority of letters, digits, dots and hyphens or a bracketed IPv6 literal
+# that IS an IPv6 address, with an optional :port in 1-65535 and nothing else
+# before the path (show_qr_is_https_host — the saved-profile validator's own parse
+# — plus url_bracketed_literal_ok). Stricter than the app's URL(string:) by policy,
+# which takes an underscore, a non-ASCII label, port 0 or 99999, and percent-encodes
+# a space: the safe direction for two tools that can only refuse, and MANUAL.md
+# names every one of those places.
+#
+# A zone id on a bracketed literal (`[fe80::1%25en0]`) is admissible, in RFC 6874's
+# spelling only: the `%` written as `%25`, the zone from the unreserved set. It
+# names an interface, not a different address — the app strips it before it
+# classifies the host, url_is_local_host does the same, and Foundation reads both
+# spellings — but the profile grammar knows no `%`, so the zone comes off here
+# before that grammar reads the literal, and only after it has been held to its
+# own shape. The raw spelling (`[fe80::1%en0]`) is refused: it is not a URL, and a
+# minter that wrote one meant `%25`.
+pairing_url_shape_ok() { # pairing_url_shape_ok <url> -> 0 iff the shape both commands accept
+  local rest authority zone literal after
+  [ -n "$1" ] || return 1
+  case "$1" in *://*) rest="${1#*://}" ;; *) return 1 ;; esac
+  pairing_url_text_ok "$1" || return 1
+  authority="${rest%%[/?#]*}"
+  case "$authority" in
+    \[*%*\]*)
+      literal="${authority%%\%*}"           # `[fe80::1`
+      after="${authority#*\]}"              # `:8080`, or nothing
+      zone="${authority#*%}"; zone="${zone%%\]*}"
+      case "$zone" in 25?*) zone="${zone#25}" ;; *) return 1 ;; esac
+      case "$zone" in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-]*) return 1 ;; esac
+      rest="${literal}]${after}${rest#"$authority"}" ;;
+  esac
+  show_qr_is_https_host "https://$rest" || return 1
+  url_bracketed_literal_ok "$authority"
+}
+
+# The gateway base rule both minting commands apply: a path ending in /v1,
+# /v1/models or /v1/chat/completions — segment-wise on the percent-decoded path,
+# exactly the ONE tail normalize_gateway_base_url strips — because the app appends
+# /v1/… to the address as written and would request /v1/v1/…. --emit-code refuses
+# an address that still ends in one after its own strip (written with two);
+# --check-code refuses the tail as gateway-url-ends-in-v1, last among the address
+# rules. The address rides stdin, never argv; fails closed without python3, which
+# each caller names as its runtime failure moments later.
+gateway_url_ends_in_v1() { # gateway_url_ends_in_v1 <url> -> 0 iff the path ends in a /v1 tail
+  printf '%s' "$1" | python3 -c '
+import re, sys
+from urllib.parse import unquote
+u = sys.stdin.read()
+rest = re.split(r"[?#]", u.split("://", 1)[1] if "://" in u else "", 1)[0]
+path = rest[rest.find("/"):] if "/" in rest else ""
+segs = [unquote(p) for p in path.split("/") if p]
+for suffix in (["v1", "chat", "completions"], ["v1", "models"], ["v1"]):
+    if len(segs) >= len(suffix) and segs[-len(suffix):] == suffix:
+        sys.exit(0)
+sys.exit(1)
+' 2>/dev/null
+}
+
+# A bracketed host has to BE an IPv6 address, with nothing but an optional :port
+# after the bracket: URL(string:) returns nil for `[fd00]` and for
+# `[fd00::1]junk]:443`, and the pure-bash helpers, which read only the first
+# hextet, pass both. Answered by the standard library's parser, the same one
+# url_self_only_literal uses. Fails OPEN without python3: this runs at validate_cli
+# time, before the runtime preflight, and a missing interpreter must never turn
+# into an exit-2 command misuse (run_emit_code and run_check_code each name the
+# missing python3 as the exit-1 runtime failure it is moments later — and
+# --check-code's own structural pass, which needs python3 anyway, refuses the
+# same literal first).
+url_bracketed_literal_ok() { # url_bracketed_literal_ok <authority> -> 1 only for a bracketed host that is not an IPv6 literal
+  case "$1" in \[*) ;; *) return 0 ;; esac
+  command -v python3 >/dev/null 2>&1 || return 0
+  printf '%s' "$1" | python3 -c '
+import ipaddress, re, sys
+m = re.match(r"\[([^\]]*)\](?::([0-9]{1,5}))?$", sys.stdin.read())
+if m is None:
+    sys.exit(1)
+try:
+    ipaddress.IPv6Address(m.group(1).split("%", 1)[0])
+except ValueError:
+    sys.exit(1)
+sys.exit(0)
+' 2>/dev/null
+}
+
+# --emit-code's face of the rule above. Echoes "<verdict> <detail>" as the rule
+# returns it, and echoes NOTHING when python3 is missing: the caller then leaves the
+# value exactly as typed — this runs at validate_cli time, before the runtime
+# preflight, so a missing interpreter must never turn into an exit-2 command misuse
+# (the same rule doctor_accept_url keeps by staying pure Bash). run_emit_code names
+# the missing python3 as an exit-1 runtime failure moments later.
+emit_display_text_grade() { # emit_display_text_grade <text> <max-scalars>
+  EMIT_DT_TEXT="$1" EMIT_DT_MAX="$2" PAYLOAD_DISPLAY_TEXT_PY="$PAYLOAD_DISPLAY_TEXT_PY" python3 - <<'PY' 2>/dev/null
+import os, sys
+exec(os.environ["PAYLOAD_DISPLAY_TEXT_PY"])
+sys.stdout.write(grade_display_text(os.environ["EMIT_DT_TEXT"], int(os.environ["EMIT_DT_MAX"])))
 PY
 }
 
@@ -221,8 +379,6 @@ emit_grade_display_text() { # emit_grade_display_text <flag> <field-word> <text>
 # report that one as exit 1 with the instruction attached.
 emit_code_validate() {
   local url norm
-  # The app's own caps, named where they are used. Both live in PairingPayload.
-  local name_max=120 model_max=200
   [ -n "$EMIT_URL" ] || usage_die "--emit-code needs the gateway's address: --url https://your.gateway (try --help)."
   # The SAME admissibility rule --setup applies at its prompt, applied here as a
   # function rather than a prompt. It has to be the same one: this command mints
@@ -232,9 +388,20 @@ emit_code_validate() {
     # The rejected value may contain a password, so the userinfo case never
     # echoes it back — the same rule the checks' URL guard follows.
     url_has_userinfo "$EMIT_URL" && usage_die "$URL_USERINFO_HINT"
-    usage_die "Can't pair '$EMIT_URL' — use https://… (or http:// toward an address only your own network can reach)."
+    usage_die "Can't pair '$(argv_for_display "$EMIT_URL")' — use https://… (or http:// toward an address only your own network can reach)."
   }
   EMIT_URL="$url"
+  # The SAME shape rule --check-code grades a minted address against, applied here
+  # before anything is minted — so a code this tool prints is never a code this
+  # tool then calls invalid. Two sentences on purpose: a control character in the
+  # value must not be echoed back, and a wrong host grammar is easier to fix with
+  # the address quoted. The text screen is pairing_url_text_ok and not a shell
+  # character class, so the answer is the same under LC_ALL=C as under a UTF-8
+  # locale — the validator's answer.
+  pairing_url_text_ok "$EMIT_URL" ||
+    usage_die "The gateway address carries whitespace or a control character inside it, or a character outside ASCII — an address is one unbroken line of visible ASCII text."
+  pairing_url_shape_ok "$EMIT_URL" ||
+    usage_die "Can't pair '$(argv_for_display "$EMIT_URL")' — the host must be letters, digits, dots and hyphens (or a bracketed IPv6 literal), with an optional :port in 1-65535 and nothing else before the path: the shape --check-code and --show-code hold an address to."
   # The SAME rewrite every other producer of a gateway URL applies — every one of
   # them reaches apply_gateway_url_normalization, and this command is the only place
   # a URL became a payload without passing through it. PAYLOAD.md promises --emit-code
@@ -251,10 +418,16 @@ emit_code_validate() {
     printf 'Using %s — Conduck adds /v1/… itself, so the base address must not already end in it.\n' "$norm" >&2
     EMIT_URL="$norm"
   fi
+  # The app strips exactly one /v1 tail, and so did the line above; an address
+  # that STILL ends in one was written with two. Refused rather than minted, so a
+  # code this tool prints is never one --check-code refuses for its /v1 tail.
+  if gateway_url_ends_in_v1 "$EMIT_URL"; then
+    usage_die "Can't pair '$(argv_for_display "$EMIT_URL")' — it still ends in /v1 after one trailing /v1 was stripped. Conduck adds /v1/… itself, so give the base address."
+  fi
 
   case "${EMIT_KIND:=custom}" in
     openclaw|hermes|custom) ;;
-    *) usage_die "--kind takes openclaw, hermes or custom (given: '$EMIT_KIND')." ;;
+    *) usage_die "--kind takes openclaw, hermes or custom (given: '$(argv_for_display "$EMIT_KIND")')." ;;
   esac
   # A name is a CUSTOM gateway's field and only a custom gateway's — PAYLOAD.md
   # omits it for the two named kinds, and the app knows what to call those two
@@ -278,11 +451,11 @@ emit_code_validate() {
   # accept, and left untrimmed it would suppress the default and mint a code the app
   # then refuses whole.
   if [ -n "$EMIT_NAME" ]; then
-    emit_grade_display_text "--name" "gateway name" "$EMIT_NAME" "$name_max"
+    emit_grade_display_text "--name" "gateway name" "$EMIT_NAME" "$PAYLOAD_NAME_MAX_SCALARS"
     EMIT_NAME="$EMIT_GRADED_TEXT"
   fi
   if [ -n "$EMIT_MODEL" ]; then
-    emit_grade_display_text "--model" "model id" "$EMIT_MODEL" "$model_max"
+    emit_grade_display_text "--model" "model id" "$EMIT_MODEL" "$PAYLOAD_MODEL_MAX_SCALARS"
     EMIT_MODEL="$EMIT_GRADED_TEXT"
   fi
   # The app REJECTS a custom gateway carrying no name, so an empty one here would
@@ -293,15 +466,21 @@ emit_code_validate() {
 
   case "${EMIT_TRANSPORT:=public}" in
     tailscale|funnel|cloudflare|public) ;;
-    *) usage_die "--transport takes tailscale, funnel, cloudflare or public (given: '$EMIT_TRANSPORT')." ;;
+    *) usage_die "--transport takes tailscale, funnel, cloudflare or public (given: '$(argv_for_display "$EMIT_TRANSPORT")')." ;;
   esac
 
   if [ -n "$EMIT_FILES_URL" ]; then
     url=$(doctor_accept_url "$EMIT_FILES_URL") || {
       url_has_userinfo "$EMIT_FILES_URL" && usage_die "$URL_USERINFO_HINT"
-      usage_die "Can't use '$EMIT_FILES_URL' as the file server — use https://… (or http:// toward an address only your own network can reach)."
+      usage_die "Can't use '$(argv_for_display "$EMIT_FILES_URL")' as the file server — use https://… (or http:// toward an address only your own network can reach)."
     }
     EMIT_FILES_URL="$url"
+    # The file server's address is held to the same shape as the gateway's, for
+    # the same reason: --check-code grades it the same way.
+    pairing_url_text_ok "$EMIT_FILES_URL" ||
+      usage_die "The file server address carries whitespace or a control character inside it, or a character outside ASCII — an address is one unbroken line of visible ASCII text."
+    pairing_url_shape_ok "$EMIT_FILES_URL" ||
+      usage_die "Can't use '$(argv_for_display "$EMIT_FILES_URL")' as the file server — the host must be letters, digits, dots and hyphens (or a bracketed IPv6 literal), with an optional :port in 1-65535 and nothing else before the path: the shape --check-code and --show-code hold an address to."
   fi
   return 0
 }
@@ -316,6 +495,13 @@ run_emit_code() {
   # dead end --forget's own narrower check exists to avoid.
   need python3 || die "--emit-code builds the pairing payload with python3, and this host doesn't have it."
   need base64  || die "--emit-code needs base64 to wrap the payload, and this host doesn't have it."
+  # bash's own trace off from here to the return: under `bash -x` the key would
+  # otherwise cross stderr — the one channel a log captures — in the assignment
+  # that reads CONDUCK_TOKEN, in the environment build_pairing_payload_json is
+  # handed, and in the printf that prints the code. Restored on the way out, as
+  # run_check_code does it, so a traced run still shows everything else.
+  local traced=false
+  case "$-" in *x*) traced=true; set +x ;; esac
 
   # Fail CLOSED on a merely-absent key. An unset CONDUCK_TOKEN is silence, and
   # reading silence as "this gateway has no key" mints a code that pairs the app
@@ -396,8 +582,47 @@ run_emit_code() {
   else
     printf 'This code names a keyless gateway and carries no secret — but it still names your gateway.\n' >&2
   fi
+  # The same plain-http statement the wizard's code screen makes, on stderr for
+  # the same reason as the line above: the address in the code is how the key
+  # travels, and a scripted caller is not a reason to stop saying it.
+  warn_plain_http_in_code >&2
   printf 'conduck-setup:v%s:%s\n' "$PAYLOAD_VERSION" "$encoded"
+  if $traced; then set -x; fi
   return 0
+}
+
+# An unencrypted address in a code is a fact about how the KEY travels, not only
+# about the messages: the app sends the bearer token on every request, so on a
+# plain-http lane anyone else on that network reads it and can then use the
+# gateway as the operator. Said where the code is shown and not only at the
+# prompt that accepted the address, because that is the screen somebody is
+# looking at when they decide to scan it, and the prompt has long scrolled away.
+# Every minter says it: the wizard's code screen (--show-code lands there too)
+# and --emit-code, on stderr. Matched on the scheme alone: by this point the
+# address has already been through the one acceptor, so a plain-http one that
+# got this far is a local one. The file-lane clause rides the SAME pair
+# build_pairing_payload_json uses to attach fileServer, so it can never name a
+# lane the code does not carry. Silent when both addresses are https.
+warn_plain_http_in_code() {
+  local plain_gw=false plain_fs=false
+  case "$GW_URL" in [Hh][Tt][Tt][Pp]://*) plain_gw=true ;; esac
+  if [ -n "$FS_URL" ] && [ -n "$FS_CRED" ]; then
+    case "$FS_URL" in [Hh][Tt][Tt][Pp]://*) plain_fs=true ;; esac
+  fi
+  $plain_gw || $plain_fs || return 0
+  if $plain_gw && $plain_fs; then
+    warn "The gateway address AND the file-lane address in this code are plain http:// — NOT ENCRYPTED."
+  elif $plain_gw; then
+    warn "The gateway address in this code is plain http:// — NOT ENCRYPTED."
+  else
+    warn "The file-lane address in this code is plain http:// — NOT ENCRYPTED."
+  fi
+  warn "Everything to and from it crosses your network in the clear, including the secret this"
+  warn "code carries for it, so anyone else on that network can read what you send and then use"
+  warn "it themselves. It also only works while the device is ON that network — away from it"
+  warn "nothing connects, and an Apple Watch used away from your iPhone never reaches it at all."
+  note "Put https:// in front of it whenever you want either of those to stop being true, then"
+  note "re-run me for a code that points at the new address."
 }
 
 # What this code actually carries, in one place, immediately before it is shown.
@@ -526,35 +751,9 @@ emit_payload() {
     warn "It also carries the FILE-SERVER PASSWORD for your shared folder, so whoever holds"
     warn "this code can read and change the files in it."
   fi
-  # An unencrypted address in this code is a fact about how the KEY travels, not
-  # only about the messages: the app sends the bearer token on every request, so on
-  # a plain-http lane anyone else on that network reads it and can then use the
-  # gateway as the operator. Said HERE and not only at the prompt that accepted the
-  # address, because this is the screen somebody is looking at when they decide to
-  # scan it, and that prompt has long scrolled away — the same argument the quick
-  # tunnel reminder below makes. --show-code re-emission lands here too.
-  # Matched on the scheme alone: by this point the address has already been through
-  # the one acceptor, so a plain-http one that got this far is a local one.
-  local plain_gw=false plain_fs=false
-  case "$GW_URL" in [Hh][Tt][Tt][Pp]://*) plain_gw=true ;; esac
-  if [ -n "$FS_URL" ] && [ -n "$FS_CRED" ]; then
-    case "$FS_URL" in [Hh][Tt][Tt][Pp]://*) plain_fs=true ;; esac
-  fi
-  if $plain_gw || $plain_fs; then
-    if $plain_gw && $plain_fs; then
-      warn "The gateway address AND the file-lane address in this code are plain http:// — NOT ENCRYPTED."
-    elif $plain_gw; then
-      warn "The gateway address in this code is plain http:// — NOT ENCRYPTED."
-    else
-      warn "The file-lane address in this code is plain http:// — NOT ENCRYPTED."
-    fi
-    warn "Everything to and from it crosses your network in the clear, including the secret this"
-    warn "code carries for it, so anyone else on that network can read what you send and then use"
-    warn "it themselves. It also only works while the device is ON that network — away from it"
-    warn "nothing connects, and an Apple Watch used away from your iPhone never reaches it at all."
-    note "Put https:// in front of it whenever you want either of those to stop being true, then"
-    note "re-run me for a code that points at the new address."
-  fi
+  # The plain-http statement, made here and not only at the prompt that accepted
+  # the address — the same argument the quick tunnel reminder below makes.
+  warn_plain_http_in_code
   # What the code IS, said in the one place every route to a code passes through:
   # setup's own emission and --show-code's re-emission both land here. It states
   # the password rule and the fact behind every "why is it asking me again?" —

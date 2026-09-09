@@ -78,12 +78,15 @@
 #   outbound request of its own. README.md and SECURITY.md state the same
 #   carve-out.
 #
-# Commands — three a script can drive, five need a person
-#   Scriptable: --check-server [url], --check-adapter [url] and --list [--json].
-#   Set CI=1 and the two checks never prompt; the last line is always a machine
-#   summary, and the exit status is the verdict. --list asks nothing in any case:
-#   it reports the setups saved on this machine, with no key, password or setup
-#   code anywhere in its output.
+# Commands — five a script can drive, five need a person
+#   Scriptable: --check-server [url], --check-adapter [url], --list [--json],
+#   --emit-code --url <u> and --check-code. Set CI=1 and the two checks never
+#   prompt; the last line is always a machine summary, and the exit status is the
+#   verdict. --list asks nothing in any case: it reports the setups saved on this
+#   machine, with no key, password or setup code anywhere in its output.
+#   --emit-code prints ONE setup code from what it is told, and --check-code grades
+#   ONE code read from stdin — offline, never echoing it — so a gateway that mints
+#   its own code can prove it before handing it to a phone.
 #   Need a person at a terminal: no arguments (the welcome menu), --setup,
 #   --show-code, --edit [id] and --forget <id>. Setup ends in a setup code that
 #   somebody scans with the Conduck app on a phone, so a machine cannot finish it —
@@ -157,5 +160,5 @@
 
 set -u -o pipefail
 
-VERSION="0.16.0"
+VERSION="0.17.0"
 PAYLOAD_VERSION=1

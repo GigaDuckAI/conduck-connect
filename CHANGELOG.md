@@ -2,6 +2,93 @@
 
 Notable changes to `conduck-connect`. Format loosely follows [Keep a Changelog](https://keepachangelog.com/); versions track the script's own `VERSION`.
 
+## [0.17.0] — a code any gateway can mint, and a validator that grades it offline
+
+### Added
+
+- **`--check-code` grades a setup code offline.** For a gateway that supports
+  Conduck natively and mints its own `conduck-setup:v1:…` code: pipe the code
+  in on stdin (or paste it at a hidden prompt) and it answers `valid: …` at
+  exit 0, or `invalid: <reason>` plus one plain-English line at exit 1, where
+  the reason is a fixed kebab-case token from a documented list
+  (`MANUAL.md` § "Validate a setup code"). It grades every import rule in
+  `PAYLOAD.md` — so a code that passes imports — plus one rule the app does
+  not apply: an address only the gateway machine itself can reach (loopback,
+  `0.0.0.0`/`::`, `localhost` in any spelling) is refused as
+  `address-only-reachable-from-the-gateway-itself`, because a code a gateway
+  mints is a code for a phone, and the app still imports such a code on
+  purpose for Conduck on the same Mac as its gateway. It is stricter than the
+  app in a few more named places, by policy (`MANUAL.md` lists them): a key
+  written twice in one object is refused rather than resolved, because the
+  app's parser and this validator would not agree on which value wins. It
+  sends no request, reads no saved state, writes nothing, never repairs its
+  input, and never echoes the code, the key, the credential or an address
+  back. The code is never an argument — `--check-code <code>` is a usage error,
+  because argv is world-readable via `ps`. `CI=1` is irrelevant to it.
+  Connectivity and certificate trust stay unchecked; the two checks are how
+  those are proven.
+
+### Changed
+
+- **A setup code that lands on the command line by mistake is never quoted
+  back.** `--check-code "$code"`, `--check-code=…`, a code where a URL, a
+  `--kind` or a `--transport` was expected — every argv refusal now says
+  `<a setup code — not shown>` where it used to echo the argument, because the
+  code is the key and the refusal is already the whole reason it must not be
+  there.
+- **`--emit-code` holds an address to the shape `--check-code` grades.** A host
+  with an underscore or a non-ASCII label, a port outside 1–65535, whitespace
+  or a non-printing character inside the address, or a zone id on an IPv6
+  literal in any spelling but `%25zone` (`[fe80::1%25en0]` mints; `%en0` is
+  refused — the RFC 6874 form, kept as a compatibility policy after RFC 9844
+  withdrew it, because the app reads it) is refused at exit 2 before anything is minted (`--url` and
+  `--files-url` alike), so a code this tool prints is never a code its own
+  validator calls invalid. The app's URL parser would take each of those;
+  refusing is the safe direction for a minter. The text rule is one python
+  function both commands run, not a shell character class, because
+  `[[:space:][:cntrl:]]` reads differently under `LC_ALL=C` and a UTF-8
+  locale — a zero-width space passed one and failed the other — and the two
+  commands have to agree whatever locale each is run in. The rule itself is
+  visible ASCII (0x21–0x7E: no space, no control character, nothing outside
+  ASCII), not python's own printable class, whose answer moves with the
+  Unicode database of the interpreter build — so a code minted with a newer
+  python3 grades the same under the one macOS ships.
+- **`--check-code` grades the base64 syntax itself.** Length a multiple of
+  four, the standard alphabet, at most two `=` and only at the end — instead
+  of leaning on `b64decode`, which forgives excess padding on the python 3.9
+  macOS ships and refuses it on 3.11+. An over-padded code is
+  `malformed-base64` under every interpreter — stricter than the app, whose
+  decoder ignores the extra `=`, as the padding rule always was.
+- **`--check-code`'s hidden prompt restores the terminal on SIGTERM and
+  SIGHUP,** not only on Enter, EOF and ^C — a killed run no longer leaves the
+  shell with echo off. And the command switches bash's own trace off while it
+  holds the code, so `bash -x` shows the dispatch and never the code.
+- **`--check-code` refuses three more shapes the app imports** — a gateway
+  address ending in `/v1` (`gateway-url-ends-in-v1`: the app appends `/v1/…`
+  itself and would request `/v1/v1/…`), a `token` under `auth: none`
+  (`keyless-code-carries-token`: the app drops it), and JSON `null` for a
+  conditional field (`null-instead-of-omitted`: the app reads it as absent) —
+  each a defect the app's tolerance hides until the phone. Its hidden prompt
+  now discards anything pasted after the first line, so a multi-line paste
+  cannot land at the shell prompt as a command once the terminal is handed back.
+- **`--emit-code` keeps the key out of `bash -x`** — trace is off from the
+  moment `CONDUCK_TOKEN` is read until the code is printed, as `--check-code`
+  does — and says on stderr when an address in the code is plain `http://`,
+  the sentence the wizard's code screen already makes.
+- **A flag or positional with an EMPTY value is a supplied flag.** `--check-code ""`,
+  `--check-code --url ""` and every other command's stray empty modifier are
+  refused at exit 2 like their non-empty spellings; they used to pass in
+  silence.
+- The app-mirror display-text rule (name and model caps, hostile scalars, and
+  the whitespace it trims — now including ZERO WIDTH SPACE, which Foundation
+  trims) has one definition, shared by `--emit-code` and `--check-code`. An
+  `--emit-code --name` made only of zero-width spaces now falls back to the
+  wizard default instead of minting a name the app refuses.
+
+### Fixed
+
+- **CI parses every script, not only the first.** The parse-only step ran `bash -n conduck-connect.sh scripts/*.sh tests/*.sh`, and `bash -n` reads only its first file argument (the rest become positional parameters — measured: a broken second file exits 0), so `scripts/` and `tests/` were never parsed; the step now loops over the files.
+
 ## [0.16.0] — a code a machine can mint, and a version that says what it grades
 
 ### What you have to do

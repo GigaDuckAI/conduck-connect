@@ -10,6 +10,7 @@
 61-check-adapter-files.inc.sh
 70-check-server.inc.sh
 80-pairing.inc.sh
+81-check-code.inc.sh
 90-dry-run.inc.sh
 91-show-code.inc.sh
 95-manage.inc.sh
