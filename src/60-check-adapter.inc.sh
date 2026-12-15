@@ -243,28 +243,19 @@ d_say() { local id="$1"; shift; say "    [$id] $*"; }
 # stdin: a response body -> 0 iff it's the contract's OpenAI error shape,
 # {"error": {"message": "<non-empty>", "type": "<non-empty>", …}}. A bare
 # {"error":{}} or a message-only body is NOT enough — the contract requires
-# both fields. Used by the 401 soft-warn and every decline/reject grader, so
-# all judge "is this a real error body?" the same way.
+# both fields. When a decline requires a machine code, check it in the same
+# strict JSON parse. Python accepts NaN and infinities by default.
 doctor_is_openai_error() {
   python3 -c 'import json,sys
-try: d = json.load(sys.stdin)
+def bad(value): raise ValueError(value)
+try: d = json.load(sys.stdin, parse_constant=bad)
 except Exception: sys.exit(1)
 e = d.get("error") if isinstance(d, dict) else None
 ok = (isinstance(e, dict)
       and isinstance(e.get("message"), str) and e.get("message")
-      and isinstance(e.get("type"), str) and e.get("type"))
-sys.exit(0 if ok else 1)' 2>/dev/null
-}
-
-# stdin: a response body; $1: a required machine code -> 0 iff error.code is
-# EXACTLY that string. The stable codes are what clients key on (prose is
-# free-form) — "looks like it declined" is not machine-verifiable, the code is.
-doctor_error_code() {
-  python3 -c 'import json,sys
-try: d = json.load(sys.stdin)
-except Exception: sys.exit(1)
-e = d.get("error") if isinstance(d, dict) else None
-sys.exit(0 if isinstance(e, dict) and e.get("code") == sys.argv[1] else 1)' "$1" 2>/dev/null
+      and isinstance(e.get("type"), str) and e.get("type")
+      and (not sys.argv[1] or e.get("code") == sys.argv[1]))
+sys.exit(0 if ok else 1)' "${1:-}" 2>/dev/null
 }
 
 # 0 iff $1 is application/json — case-insensitive, parameters tolerated
@@ -1502,8 +1493,7 @@ print(json.dumps({"messages": [{"role": "user", "content": "Reply with exactly: 
     || die "Could not build the test request (python3 failed)."
   if doctor_chat_eval "$payload"; then
     if [ "$count" -gt 1 ]; then bogus="accepted"; else bogus="ignored"; fi
-  elif [ "$DCC_CODE" = "400" ] && printf '%s' "$DCC_BODY" | doctor_is_openai_error \
-       && printf '%s' "$DCC_BODY" | doctor_error_code "model_not_found"; then
+  elif [ "$DCC_CODE" = "400" ] && printf '%s' "$DCC_BODY" | doctor_is_openai_error "model_not_found"; then
     bogus="rejected"
   else
     bogus="fail"; bogus_reason="$DCE_REASON"
@@ -1701,8 +1691,7 @@ doctor_image_input_check() {
     doctor_carried_model_note "$id" "$DOCTOR_MODEL_LANE_ID"
     return 1
   fi
-  if [ "$DCC_CODE" = "400" ] && printf '%s' "$DCC_BODY" | doctor_is_openai_error \
-     && printf '%s' "$DCC_BODY" | doctor_error_code "image_unsupported"; then
+  if [ "$DCC_CODE" = "400" ] && printf '%s' "$DCC_BODY" | doctor_is_openai_error "image_unsupported"; then
     DOCTOR_IMAGE_INPUT="DECLINED"
     d_ok "$id" "image input — declined with HTTP 400 + code \"image_unsupported\" (honest refusal, allowed)"
     doctor_carried_model_note "$id" "$DOCTOR_MODEL_LANE_ID"

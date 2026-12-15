@@ -38,7 +38,17 @@ Modes ("good" behavior unless listed):
                    no-delete by status alone, and the reason the checker
                    must probe an absent name before concluding anything
     no-mkcol       MKCOL answers 405 (everything else good)
+    flat-no-list   MKCOL answers 405 and agent folders hide their children
     no-final-newline GET removes one trailing newline from otherwise correct bytes
+    output-error   GET returns the exact agent bytes with HTTP 500
+    output-collision  an existing outer folder holds a file from another run
+    fresh-collision   the random freshness filename is already occupied
+    nested-collision  a pre-existing directory refuses MKCOL
+    input-rejected    normal probes pass but the agent input upload fails
+    propfind-miss  missing collections return an exact one-row 207 miss
+    propfind-other-miss  the missing row names another collection
+    propfind-property-miss  a property alone is missing on the requested resource
+    propfind-extra-miss  a second row makes the 207 ambiguous
     first-output-404 the first GET of each existing output-*.txt answers 404
     hang-output-get GET of an existing output-*.txt stalls for
                     $WEBDAV_HANG_SECONDS (default 10)
@@ -242,6 +252,9 @@ def make_handler(cfg):
             if rel is None:
                 return self._send(403, "Forbidden")
             full = os.path.join(served, rel)
+            if mode == "fresh-collision" and rel.endswith("-fresh.txt") and not os.path.exists(full):
+                with open(full, "xb") as fh:
+                    fh.write(b"previous run")
             if os.path.isdir(full):
                 return self._send(200, "directory")
             if not os.path.isfile(full) or not self._visible(full, rel):
@@ -261,6 +274,8 @@ def make_handler(cfg):
                 return self._send(404, "Not Found")
             with open(full, "rb") as fh:
                 data = fh.read()
+            if mode == "output-error" and os.path.basename(rel).startswith("output-"):
+                return self._send(500, data)
             if mode == "no-final-newline" and data.endswith(b"\n"):
                 data = data[:-1]
             rng = self.headers.get("Range")
@@ -293,6 +308,23 @@ def make_handler(cfg):
             if rel is None:
                 return self._send(403, "Forbidden")
             full = os.path.join(served, rel)
+            depth = self.headers.get("Depth", "1").strip()
+            if mode == "output-collision" and rel.endswith("-out") and not os.path.exists(full):
+                os.mkdir(full)
+                with open(os.path.join(full, "previous.txt"), "xb") as fh:
+                    fh.write(b"previous run")
+            if not os.path.exists(full) and mode in (
+                    "propfind-miss", "propfind-other-miss", "propfind-property-miss", "propfind-extra-miss"):
+                href = "/other/" if mode == "propfind-other-miss" else "/" + quote(rel) + "/"
+                code = "410 Gone" if depth == "0" else "404 Not Found"
+                status = "<d:status>HTTP/1.1 %s</d:status>" % code
+                if mode == "propfind-property-miss":
+                    status = "<d:propstat>%s</d:propstat>" % status
+                row = "<d:response><d:href>%s</d:href>%s</d:response>" % (href, status)
+                if mode == "propfind-extra-miss":
+                    row += row
+                return self._send(207, '<d:multistatus xmlns:d="DAV:">%s</d:multistatus>' % row,
+                                  extra=[("Content-Type", "application/xml")])
             # The catch-all answers 207 for a path it never had, which is the
             # one shape that makes every other listing meaningless: a server
             # that cannot say "not there" can say nothing believable about what
@@ -310,7 +342,6 @@ def make_handler(cfg):
             # contents the server cannot read answers with exactly that one
             # entry, which is what propfind-hides-contents reproduces. Anything
             # grading this response has to look for the entry it wants by name.
-            depth = self.headers.get("Depth", "1").strip()
             hrefs = ["/" + quote(rel) + "/" if rel else "/"]
             # The collection's own row stays honest under listing-foreign-href;
             # only the children move. That is the sharper sabotage: the answer
@@ -319,7 +350,7 @@ def make_handler(cfg):
             elsewhere = "http://conduck-listing-elsewhere.invalid" \
                 if mode == "listing-foreign-href" else ""
             if os.path.isdir(full) and depth != "0" \
-                    and mode != "propfind-hides-contents":
+                    and mode not in ("propfind-hides-contents", "flat-no-list"):
                 for child in sorted(os.listdir(full)):
                     child_rel = (rel + "/" + child) if rel else child
                     if not self._visible(os.path.join(full, child), child_rel):
@@ -345,6 +376,8 @@ def make_handler(cfg):
             rel = self._relpath()
             if rel is None:
                 return self._send(403, "Forbidden")
+            if mode == "input-rejected" and "__input-" in rel:
+                return self._send(503, "Input temporarily unavailable")
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length else b""
             full = os.path.join(served, rel)
@@ -437,12 +470,16 @@ def make_handler(cfg):
                 return
             if mode in ("read-only",):
                 return self._send(403, "Read-only")
-            if mode in ("no-mkcol", "mkcol-refused-auto-parents"):
+            if mode in ("no-mkcol", "mkcol-refused-auto-parents", "flat-no-list"):
                 return self._send(405, "Method Not Allowed")
             rel = self._relpath()
             if rel is None:
                 return self._send(403, "Forbidden")
             full = os.path.join(served, rel)
+            if mode == "nested-collision" and rel.endswith("-dir"):
+                os.mkdir(full)
+                with open(os.path.join(full, "previous.txt"), "xb") as fh:
+                    fh.write(b"previous run")
             parent = os.path.dirname(full)
             if parent and not os.path.isdir(parent):
                 return self._send(409, "Conflict")

@@ -147,6 +147,7 @@ strict-fields-image-413|strict-fields-image-413|--deep|no|1|CHAT_BASIC,HISTORY_I
 reject-unknown-field|reject-unknown-field|--deep|no|1|CHAT_BASIC|core=FAIL exit=1
 bogus-model-200|bogus-model-200|--deep|no|1|MODEL_SELECTION|core=FAIL exit=1
 error-missing-type|error-missing-type|--deep|no|1|MODEL_SELECTION|core=FAIL exit=1
+error-nan|error-nan|--deep|no|1|MODEL_SELECTION|core=FAIL exit=1
 sse-despite-false|sse-despite-false|--deep|no|1|CHAT_BASIC,HISTORY_IMAGE,IMAGE_INPUT,MODEL_SELECTION|history_image=FAIL stream=PASS image_input=FAIL exit=1
 reject-stream-true|reject-stream-true|--deep|no|1|STREAM_SYNC|core=FAIL stream=FAIL exit=1
 sse-on-stream-true|sse-on-stream-true|--deep|no|1|STREAM_SYNC|core=FAIL stream=FAIL exit=1
@@ -687,7 +688,18 @@ files-delete-lies|files-good|delete-lies|full|--files|0|-|core=PASS file_transpo
 files-delete-dir-lies|files-good|delete-dir-lies|full|--files|0|-|core=PASS file_transport=PASS file_access=PASS file_e2e=PASS exit=0|dir-empty
 files-delete-no-collection|files-good|delete-no-collection|full|--files|0|-|core=PASS file_transport=PASS file_access=PASS file_e2e=PASS exit=0|dir-empty
 files-delete-collection-refused|files-good|delete-collection-refused|full|--files|0|-|core=PASS file_transport=PASS file_access=PASS file_e2e=PASS exit=0|dir-empty
-files-no-mkcol|files-good|no-mkcol|full|--files|1|FILES_NESTED|core=PASS file_transport=FAIL file_access=PASS file_e2e=PASS exit=1|-
+files-no-mkcol|files-good|no-mkcol|full|--files|0|-|core=PASS file_transport=PASS file_access=PASS file_e2e=PASS exit=0|dir-empty
+files-flat-no-list|files-good|flat-no-list|full|--files|1|FILE_E2E|core=PASS file_access=PASS file_e2e=FAIL exit=1|dir-empty
+files-truncated-get|files-good|no-final-newline|full|--files|1|FILES_NESTED,FILE_E2E|core=PASS file_transport=FAIL file_access=PASS file_e2e=FAIL exit=1|dir-empty
+files-output-error|files-good|output-error|full|--files|1|FILE_E2E|core=PASS file_transport=PASS file_access=PASS file_e2e=FAIL exit=1|dir-empty
+files-output-collision|files-good|output-collision|full|--files|1|FILE_COPY_BYTES|core=PASS file_access=ERROR file_e2e=NOT_RUN exit=1|previous-kept
+files-nested-collision|files-good|nested-collision|full|--files|1|FILES_NESTED|core=PASS file_transport=ERROR exit=1|previous-kept
+files-input-rejected|files-good|input-rejected|full|--files|1|FILES_WRITE_THROUGH|core=PASS file_transport=FAIL file_access=PASS file_e2e=PASS exit=1|dir-empty
+files-fresh-collision|files-good|fresh-collision|full|--files|1|FILES_READ_FRESH|core=PASS file_transport=ERROR file_access=PASS file_e2e=PASS exit=1|previous-kept
+files-propfind-miss|files-good|propfind-miss|full|--files|0|-|core=PASS file_transport=PASS file_access=PASS file_e2e=PASS exit=0|dir-empty
+files-propfind-other-miss|files-good|propfind-other-miss|full|--files|1|FILES_LISTING,FILE_COPY_BYTES|core=PASS file_transport=FAIL file_access=ERROR file_e2e=NOT_RUN exit=1|dir-empty
+files-propfind-property-miss|files-good|propfind-property-miss|full|--files|1|FILES_LISTING,FILE_COPY_BYTES|core=PASS file_transport=FAIL file_access=ERROR file_e2e=NOT_RUN exit=1|dir-empty
+files-propfind-extra-miss|files-good|propfind-extra-miss|full|--files|1|FILES_LISTING,FILE_COPY_BYTES|core=PASS file_transport=FAIL file_access=ERROR file_e2e=NOT_RUN exit=1|dir-empty
 files-mkcol-auto-parents|files-good|mkcol-refused-auto-parents|full|--files|0|-|core=PASS file_transport=PASS file_access=PASS file_e2e=PASS exit=0|dir-empty
 files-no-propfind|files-good|no-propfind|full|--files|1|FILES_LISTING,FILE_COPY_BYTES|core=PASS file_transport=FAIL file_access=ERROR file_e2e=NOT_RUN exit=1|dir-empty
 files-propfind-catch-all|files-good|propfind-catch-all|full|--files|1|FILES_LISTING,FILE_COPY_BYTES|core=PASS file_transport=FAIL file_access=ERROR file_e2e=NOT_RUN exit=1|dir-empty
@@ -747,6 +759,12 @@ run_file_case() { # run_file_case <table-row>
   grade_adapter "$name" "$rc" "$expexit" "$expfails" "$dargs" "$frags" || return
 
   case "$post" in
+    previous-kept)
+      local previous
+      previous=$(find "$SERVED" -type f \( -name 'previous.txt' -o -name '*-fresh.txt' \) -print)
+      if [ ! -f "$previous" ] || ! grep -qx 'previous run' "$previous"; then
+        fail_case "$name" "cleanup removed or changed a file the probe did not create"; return
+      fi ;;
     dir-empty)
       local left; left=$(check_artifacts "$SERVED")
       if [ -n "$left" ]; then
@@ -5800,7 +5818,8 @@ keyless-404|none|404|11434|yes|no|no|no'
           fail_case "$name" "[$arm] the likeliest cause of a 403 was not named"; return
         fi
         if ! warning_states "$flat" 'proxy_set_header Host' ||
-           ! warning_states "$flat" 'OLLAMA_HOST=0\.0\.0\.0|non-loopback address'; then
+           ! warning_states "$flat" 'private.*authenticated reverse proxy' ||
+           warning_states "$flat" 'OLLAMA_HOST=0\.0\.0\.0'; then
           fail_case "$name" "[$arm] a 403 named the cause but not a cure that works"; return
         fi
         # OLLAMA_ORIGINS may be MENTIONED (it is the most-cited answer to "Ollama refuses
@@ -8840,7 +8859,7 @@ run_help_surface_case() {
   # Written out, not read from the artifact: the point is that a release BUMPED
   # it, and a test that derives the number from the same file it grades can never
   # notice a release that forgot to.
-  if [ "$(TERM=dumb bash "$SCRIPT" --version 2>/dev/null)" != "conduck-connect 0.17.0" ]; then
+  if [ "$(TERM=dumb bash "$SCRIPT" --version 2>/dev/null)" != "conduck-connect 0.17.1" ]; then
     fail_case "$name" "--version did not print the expected public version"; return
   fi
   # The manage surface is public CLI, so --help owes it the same contract as the
@@ -9701,8 +9720,9 @@ run_url_userinfo_refused_case() {
   local name="urls-refuse-embedded-credentials" funcs out
   local cred='https://spy:hunter2@gateway.example.test'
 
-  funcs=$(extract_funcs url_has_userinfo doctor_accept_url)
-  if ! grep_var "$funcs" -qF 'doctor_accept_url()'; then
+  funcs=$(extract_funcs url_has_userinfo url_is_local_host doctor_accept_url)
+  if ! grep_var "$funcs" -qF 'doctor_accept_url()' ||
+     ! grep_var "$funcs" -qF 'url_is_local_host()'; then
     fail_case "$name" "could not extract the URL acceptors from the release artifact"; return
   fi
   out=$(FUNCS="$funcs" CRED="$cred" bash -c '
@@ -9716,7 +9736,7 @@ for u in "$CRED" "http://127.0.0.1@evil.example.test:8080" \
 done
 # An ordinary URL with an @ only in the PATH is still fine — the guard parses the
 # authority, it does not grep the whole string.
-doctor_accept_url "https://gateway.example.test/user@host/v1" || printf "REGRESSED<path-@>\n"
+doctor_accept_url "https://gateway.example.test/user@host/v1" >/dev/null || printf "REGRESSED<path-@>\n"
 doctor_accept_url "http://127.0.0.1:8080" >/dev/null || printf "REGRESSED<loopback>\n"
 printf "DONE\n"
 ') || { fail_case "$name" "doctor_accept_url failed to run in isolation"; return; }

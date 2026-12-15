@@ -729,6 +729,32 @@ analysis_status() {
   hermes_config_analysis "$@" | awk -F '\t' '$1 == "status" { print $2; exit }'
 }
 
+test_hermes_config_without_final_newline() {
+  local ws="$TMP/hermes-eof" cfg="$TMP/hermes-eof.yaml" real_ws
+  mkdir -p "$ws"
+  real_ws=$(real_path_of "$ws")
+  # A valid final YAML item doesn't need a newline. Adding a file tool must
+  # preserve the terminal tool and leave an already correct cwd untouched.
+  printf 'terminal:\n  cwd: "%s" # local agent\nplatform_toolsets:\n  api_server:\n    - terminal' \
+    "$real_ws" > "$cfg"
+  chmod 640 "$cfg"
+  printf '\n    - file\n' | cat "$cfg" - > "$cfg.expected"
+  expect_eq "Hermes appends file after an unterminated toolset line" \
+    "$(analysis_status "$cfg" "$ws" apply)" "applied"
+  expect_eq "Hermes appended toolset is file-ready" "$(analysis_status "$cfg" "$ws")" "ready"
+  expect_eq "Hermes config keeps the user's permissions" "$(file_mode "$cfg")" "640"
+  if cmp -s "$cfg" "$cfg.expected"; then
+    pass "Hermes preserves terminal as a separate tool and keeps unrelated comments"
+  else
+    fail "Hermes preserves terminal as a separate tool and keeps unrelated comments" "$(cat "$cfg")"
+  fi
+
+  printf 'terminal:' > "$cfg"
+  expect_eq "Hermes inserts cwd below an unterminated section header" \
+    "$(analysis_status "$cfg" "$ws" apply)" "applied"
+  expect_eq "Hermes inserted cwd re-checks ready" "$(analysis_status "$cfg" "$ws")" "ready"
+}
+
 test_hermes_config() {
   local ws="$TMP/hermes-workspace" cfg="$TMP/hermes-config.yaml" real_ws
   mkdir -p "$ws"
@@ -1312,6 +1338,28 @@ PY
 }
 expect_block_says() { # expect_block_says <label> <file> <literal text>
   if grep -Fq -- "$3" "$2"; then pass "$1"; else fail "$1" "the installed block does not say it"; fi
+}
+
+test_hermes_workspace_permissions() {
+  local parent="$TMP/hermes-parent" ws="$TMP/hermes-parent/nested/files" out rc
+  mkdir -p "$parent"
+  chmod 750 "$parent"
+  out=$(umask 022; CONFIRM_ANSWER=y install_conduck_hermes_block "$ws" 2>&1); rc=$?
+  if [ "$rc" != "0" ] || [ ! -f "$ws/HERMES.md" ]; then
+    fail "Hermes guidance creates its workspace on first install" "$out"
+    return
+  fi
+  expect_eq "Hermes guidance creates a private workspace" "$(file_mode "$ws")" "700"
+  expect_eq "Hermes guidance creates private intermediate directories" "$(file_mode "$parent/nested")" "700"
+  expect_eq "Hermes guidance preserves existing parent permissions" "$(file_mode "$parent")" "750"
+
+  chmod 750 "$ws"
+  printf 'Local guidance\n' > "$ws/HERMES.md"
+  chmod 640 "$ws/HERMES.md"
+  expect_eq "Hermes can install guidance into an existing workspace" \
+    "$(umask 077; hermes_guidance_edit "$ws/HERMES.md" apply)" "applied"
+  expect_eq "Hermes preserves an existing workspace mode" "$(file_mode "$ws")" "750"
+  expect_eq "Hermes preserves an existing guidance mode" "$(file_mode "$ws/HERMES.md")" "640"
 }
 
 test_hermes_guidance() {
@@ -2910,6 +2958,31 @@ test_hermes_recall_operator_flow() {
 
   reset_recall_run
   HOME="$saved_home"
+}
+
+test_hermes_stale_file_preview() {
+  local HOME="$TMP/hermes-preview-home" ws="$TMP/hermes-preview-workspace" out rc
+  local cfg="$HOME/.hermes/config.yaml"
+  mkdir -p "$HOME/.hermes" "$ws"
+  # The preview offers only a cwd change. Another editor then revokes file
+  # access. Approving that preview must not silently grant the tool back.
+  printf '%s\n' 'terminal:' '  cwd: "/old"' 'platform_toolsets:' '  api_server: ["web", "file"]' > "$cfg"
+  printf '%s\n' 'terminal:' '  cwd: "/old"' 'platform_toolsets:' '  api_server: ["web"]' > "$cfg.new"
+  out=$(
+    reset_recall_run
+    confirm() {
+      [ "$2" = "file.hermes.apply_config" ] || return 1
+      cp "$cfg.new" "$cfg"
+    }
+    restart_hermes_for_config() { printf 'restarted\n'; }
+    hermes_file_readiness_step "$ws" 2>&1
+  ); rc=$?
+  expect_eq "Hermes refuses stale file consent" "$rc" "1"
+  if cmp -s "$cfg" "$cfg.new" && ! grep_var "$out" -q 'restarted'; then
+    pass "Hermes leaves a concurrent tool revocation intact without restarting"
+  else
+    fail "Hermes leaves a concurrent tool revocation intact without restarting" "$out"
+  fi
 }
 
 test_hermes_recall_file_lane() {
@@ -6828,6 +6901,7 @@ test_systemd_unit_writer
 test_unit_writer_umask_is_scoped
 test_tools_block_is_agent_readable
 test_hermes_config
+test_hermes_config_without_final_newline
 test_hermes_blank_and_comment_lines
 test_hermes_recall_classification
 test_hermes_printed_advice_parses
@@ -6838,9 +6912,11 @@ test_hermes_recall_edits
 test_hermes_toolset_gloss
 test_hermes_change_reach_note
 test_hermes_recall_operator_flow
+test_hermes_stale_file_preview
 test_hermes_recall_file_lane
 test_hermes_recall_reach
 test_hermes_checked_handoff
+test_hermes_workspace_permissions
 test_hermes_guidance
 test_hermes_guidance_consent
 test_local_service_gate

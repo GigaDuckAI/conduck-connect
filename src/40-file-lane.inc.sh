@@ -2794,6 +2794,9 @@ setup_file_lane() {
     tailscale|funnel)
       local gw_funnel=false; [ "$TRANSPORT" = "funnel" ] && gw_funnel=true
       local host; host=$(tailscale_dns_name)
+      # File setup can include several prompts after the gateway exposure.
+      # Do not reuse a route that gained a second handler in the meantime.
+      ts_targets
       local existing; existing=$(ts_port_for_backend "$FS_LOCAL_PORT")
       if [ -n "$existing" ]; then
         # Already exposed — reuse THIS mapping; apply the scope-match policy.
@@ -2804,10 +2807,6 @@ setup_file_lane() {
           ok "File lane ready at $FS_URL (reusing its existing $everb exposure)."
         else
           resolve_fs_scope_mismatch "$ehttps" "$everb" "$host"
-        fi
-        # The lane's own backend can carry stale public Funnels on OTHER ports too.
-        if [ "$SCOPE" = "private" ] && [ -n "$FS_CRED" ] && [ -n "$FS_URL" ]; then
-          sweep_stale_public_funnels "$FS_LOCAL_PORT" "${FS_URL##*:}" "$host"
         fi
       elif $REUSE_ONLY; then
         note "(reuse-only: the file lane has no HTTPS exposure yet and I won't create one — leaving it out)"
@@ -2828,6 +2827,11 @@ setup_file_lane() {
         warn "No free HTTPS port for the file lane on this transport — skipping the file lane."
         FS_CRED=""   # no permitted port free; file lane skipped
         fs_lane_residue_note
+      fi
+      # A new private route can coexist with a shared public port that was
+      # ineligible for reuse. Disclose it even on this first setup.
+      if [ "$SCOPE" = "private" ] && [ -n "$FS_CRED" ] && [ -n "$FS_URL" ]; then
+        sweep_stale_public_funnels "$FS_LOCAL_PORT" "${FS_URL##*:}" "$host"
       fi
       ;;
     cloudflare)

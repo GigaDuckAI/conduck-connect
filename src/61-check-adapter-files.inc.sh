@@ -28,14 +28,14 @@
 # absent, name them once, and read back only what the agent put there.
 #
 # Safety: every artifact name carries a per-run nonce and the recognizable
-# conduck-check- prefix; targets are REGISTERED before creation and removed
+# conduck-check- prefix; targets are registered for cleanup and removed
 # by exact name only (never a glob); direct-disk operations revalidate the
 # folder's pinned device+inode first; cleanup failure is ERROR, not silence.
 
 DF_URL=""; DF_DIR=""; DF_CRED=""; DF_USER="conduck"
 DF_DEV_INO=""      # "<dev>:<ino>" pinned at resolve time — every direct disk op revalidates
 DF_RUN=""          # per-run namespace nonce; every artifact name carries it
-DF_ARTS=()         # "tier<TAB>kind<TAB>relkey" — registered BEFORE creation; tier T|A, kind file|dir
+DF_ARTS=()         # "tier<TAB>kind<TAB>relkey" — tier T|A, kind file|dir
 # A literal newline in a plain variable. The delete pass builds a newline-
 # delimited key list and tests it INSIDE $(…), where bash 3.2 — the shell macOS
 # ships — cannot parse a `case` at all: it reads the first pattern's ")" as the
@@ -52,11 +52,9 @@ DF_WROTE=false     # true once a mutating operation could have created something
 DF_BOX_OUTER=""    # first segment  — "conduck-check-<run>-out"
 DF_BOX=""          # both segments  — "<outer>/out-<32hex>"
 DF_OKEY=""         # the sentinel's full relative key inside the box
-# Tier 1's negative control, consumed by tier 2. A lane that answers 207 for a
-# collection which cannot exist cannot witness the box's absence either, and
-# tier 2 has to say THAT rather than "the folder was already there" — the two
-# send an operator to completely different places.
+# Tier 1's negative control, consumed by tier 2.
 DF_ABSENCE_TRUSTED=false
+DF_FLAT_UPLOAD=false
 df_register() { DF_ARTS+=("$1"$'\t'"$2"$'\t'"$3"); }
 
 # The file lane's own curl: same egress isolation as the chat probes (`-q`
@@ -81,7 +79,7 @@ doctor_curl_fs() { # doctor_curl_fs <real|wrong|none> <curl args…>
 }
 doctor_fs_code() { # doctor_fs_code <real|wrong|none> [curl args…] <url> -> echoes 3-digit code, 000 on transport failure
   local code
-  code=$(doctor_curl_fs "$1" -o /dev/null -w '%{http_code}' "${@:2}" 2>/dev/null) || true
+  code=$(doctor_curl_fs "$1" -o /dev/null -w '%{http_code}' "${@:2}" 2>/dev/null) || code=000
   case "$code" in [0-9][0-9][0-9]) printf '%s' "$code" ;; *) printf '000' ;; esac
 }
 # The ONE door for every mutating WebDAV verb (PUT, MKCOL) — same contract as
@@ -91,11 +89,24 @@ doctor_fs_code() { # doctor_fs_code <real|wrong|none> [curl args…] <url> -> ec
 # record is exactly what FILES_WRITE_THROUGH exists to catch), so any status
 # counts. A 000 means no server answered at all: nothing can have been created,
 # and a later DELETE to the same silent lane cannot remove anything either.
-doctor_fs_write() { # doctor_fs_write <real|wrong|none> [curl args…] <url> -> echoes 3-digit code
-  local code
-  code=$(doctor_fs_code "$@")
-  [ "$code" = "000" ] || DF_WROTE=true
-  printf '%s' "$code"
+doctor_fs_write() { # <result variable> <real|wrong|none> [curl args…] <url>
+  # A command substitution around this function loses DF_WROTE on return.
+  local result
+  result=$(doctor_fs_code "${@:2}")
+  [ "$result" = "000" ] || DF_WROTE=true
+  printf -v "$1" '%s' "$result"
+}
+
+# Keep bytes out of shell variables: command substitution strips final LFs.
+doctor_fs_download_matches() { # <url> <expected file>
+  local download status matched=false
+  download=$(mktemp "${TMPDIR:-/tmp}/conduck-download.XXXXXX" 2>/dev/null) || return 1
+  if status=$(doctor_curl_fs real --max-filesize 1048576 -o "$download" -w '%{http_code}' "$1" 2>/dev/null) \
+      && [ "$status" = "200" ] && cmp -s "$2" "$download"; then
+    matched=true
+  fi
+  rm -f "$download" 2>/dev/null
+  $matched
 }
 
 doctor_files_dir_ok() { # the pinned-identity gate before EVERY direct disk operation
@@ -220,7 +231,15 @@ doctor_files_resolve() {
     src="saved profile"
     out=$(python3 - "$GW_URL" "$STATE_DIR" <<'PY' 2>/dev/null
 import glob, json, os, sys
-want = sys.argv[1].rstrip("/").lower()
+from urllib.parse import urlsplit
+
+def endpoint(url):
+    # A path can identify a different gateway on the same host. Only fold
+    # scheme and authority when choosing a folder for a mutating check.
+    u = urlsplit(url)
+    return (u.scheme.lower(), u.netloc.lower(), u.path.rstrip("/"), u.query, u.fragment)
+
+want = endpoint(sys.argv[1])
 hits = []
 for pf in sorted(glob.glob(os.path.join(sys.argv[2], "profile-*.json"))):
     try:
@@ -229,7 +248,10 @@ for pf in sorted(glob.glob(os.path.join(sys.argv[2], "profile-*.json"))):
         continue
     gw = d.get("gateway") or {}
     fs = d.get("fileServer")
-    url = (gw.get("url") or "").rstrip("/").lower()
+    try:
+        url = endpoint(gw.get("url") or "")
+    except (ValueError, TypeError, AttributeError):
+        continue
     if url == want and isinstance(fs, dict):
         hits.append((gw.get("id") or "", str(fs.get("localPort") or ""), fs.get("folder") or ""))
 if len(hits) != 1:
@@ -315,7 +337,7 @@ PY
 
 # Tier 1 — transport. Sets DOCTOR_FILE_TRANSPORT.
 doctor_files_transport() {
-  local tfail=0 terr=0 disk_ok=true code out body tmpd tmp uprobe hdrs
+  local tfail=0 terr=0 disk_ok=true code out tmpd tmp uprobe hdrs
   local wkey="conduck-check-$DF_RUN-wt.txt"
   local fkey="conduck-check-$DF_RUN-fresh.txt"
   local ukey1="conduck-check-$DF_RUN-unauth-none.txt"
@@ -355,7 +377,7 @@ doctor_files_transport() {
   # write-through: PUT over WebDAV must land byte-identical in the folder.
   df_register T file "$wkey"
   printf '%s\n' "$wt_nonce" > "$tmp"
-  code=$(doctor_fs_write real -T "$tmp" "$DF_URL/$wkey")
+  doctor_fs_write code real -T "$tmp" "$DF_URL/$wkey"
   local wt_ok=false
   case "$code" in
     2??)
@@ -398,14 +420,14 @@ doctor_files_transport() {
   fi
   df_register T file "$ukey1"
   printf 'conduck-check unauth probe\n' > "$uprobe"
-  code=$(doctor_fs_write none -T "$uprobe" "$DF_URL/$ukey1")
+  doctor_fs_write code none -T "$uprobe" "$DF_URL/$ukey1"
   case "$code" in
     401|403) d_ok FILES_AUTH_WRITE_MISSING "PUT without a password is refused (HTTP $code)" ;;
     2??)     d_bad FILES_AUTH_WRITE_MISSING "PUT with NO password was ACCEPTED (HTTP $code) — anyone can write into this folder"; tfail=$((tfail+1)) ;;
     *)       d_bad FILES_AUTH_WRITE_MISSING "PUT without a password answered HTTP $code (expected 401/403)"; tfail=$((tfail+1)) ;;
   esac
   df_register T file "$ukey2"
-  code=$(doctor_fs_write wrong -T "$uprobe" "$DF_URL/$ukey2")
+  doctor_fs_write code wrong -T "$uprobe" "$DF_URL/$ukey2"
   case "$code" in
     401|403) d_ok FILES_AUTH_WRITE_WRONG "PUT with a WRONG password is refused (HTTP $code)" ;;
     2??)     d_bad FILES_AUTH_WRITE_WRONG "PUT with a WRONG password was ACCEPTED (HTTP $code)"; tfail=$((tfail+1)) ;;
@@ -418,32 +440,35 @@ doctor_files_transport() {
   # with a 404 for the future name FIRST — on a cold cache even the broken
   # 5-minute default answers instantly, and this check exists to catch it.
   if $disk_ok; then
-    df_register T file "$fkey"
     code=$(doctor_fs_code real -r 0-0 "$DF_URL/$fkey")
     if [ "$code" = "404" ]; then
       # Revalidate the pinned folder identity IMMEDIATELY before the direct
       # write — the resolve-time check is several network round-trips old.
       if doctor_files_dir_ok; then
-        # O_CREAT lands the name before the write can fail, so the create COUNTS
-        # from here on whether or not it reports OK.
-        DF_WROTE=true
+        # O_EXCL proves ownership. A failed open, even after an HTTP miss,
+        # must never register somebody else's file for cleanup.
         out=$(python3 - "$DF_DIR" "$fkey" <<'PY' 2>/dev/null
 import os, secrets, sys
 p = os.path.join(sys.argv[1], sys.argv[2])
 fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o644)
+print("CREATED", flush=True)
 os.write(fd, ("conduck-check freshness " + secrets.token_hex(16) + "\n").encode())
 os.fsync(fd)
 os.close(fd)
 print("OK")
 PY
 )
+        if [[ "$out" == CREATED* ]]; then
+          df_register T file "$fkey"
+          DF_WROTE=true
+        fi
       else
         out="UNSAFE"
       fi
       if [ "$out" = "UNSAFE" ]; then
         d_bad FILES_READ_FRESH "the folder failed its identity check right before the direct write — refusing"
         terr=$((terr+1))
-      elif [ "$out" = "OK" ]; then
+      elif [ "$out" = $'CREATED\nOK' ]; then
         local t0 now elapsed first=""
         t0=$(python3 -c 'import time; print("%.3f" % time.monotonic())')
         while :; do
@@ -500,58 +525,46 @@ PY
     note "  [FILES_PROBE_COMPAT] skipped — need the write-through file to probe against."
   fi
 
-  # nested folders: a REQUIREMENT, not a capability. Conduck names a per-reply
-  # destination two segments deep and creates neither, so a lane that cannot
-  # hold such a path cannot deliver — there is no flat fallback to degrade into.
-  #
-  # THE NESTED PUT PLUS A BYTE-ECHOING GET IS THE VERDICT; MKCOL is best-effort
-  # and only breaks the tie when that PUT is refused. That is the app's own rule
-  # (`FileServerClient.probeFolderCapability`: PUT 2xx + echo -> capable; a
-  # 403/405/409 PUT is a folder REJECTION only where the collection provably
-  # existed, and otherwise proves nothing). A WebDAV server that creates missing
-  # parents on PUT and refuses MKCOL carries this lane perfectly, so grading it
-  # on the MKCOL answer alone fails a lane that works.
-  df_register T file "$nkey/n.txt"
-  df_register T dir "$nkey"
+  # Inbound uploads can fall back to a flat key. The agent must still create
+  # both output segments and serve a readable listing in the next tier.
   local nested_ok=false mkcol_code mkcol_made=false
-  mkcol_code=$(doctor_fs_write real -X MKCOL "$DF_URL/$nkey/")
-  # Conclusive-created is 2xx ONLY. RFC 4918 reads 405 as "the collection is
-  # already there", and the app takes it that way because its probe collection
-  # has a FIXED name an earlier run may have made; this one carries a per-run
-  # nonce that nothing can have created, so here a 405 can only mean the method
-  # itself is refused.
-  case "$mkcol_code" in 2??) mkcol_made=true ;; esac
-  printf 'conduck-check nested probe\n' > "$tmp"
-  code=$(doctor_fs_write real -T "$tmp" "$DF_URL/$nkey/n.txt")
-  body=$(doctor_curl_fs real "$DF_URL/$nkey/n.txt" 2>/dev/null) || body=""
-  # Four outcomes, four different repairs: the nested write landing and reading
-  # back correctly, reading back empty, reading back wrong, and being refused.
-  # A single message carrying only the PUT's status prints "(HTTP 201)" next to
-  # a failure, which reads as if the 201 is the problem — so the status stays
-  # where it IS the finding, and the read-back failures name the read instead.
-  if [ "${code#2}" != "$code" ]; then
-    if [ "$body" = "conduck-check nested probe" ]; then
+  doctor_fs_write mkcol_code real -X MKCOL "$DF_URL/$nkey/"
+  # 405 can mean "already exists". Only authorize a recursive DELETE on
+  # a collection we created, or a confirmed miss before an auto-creating PUT.
+  if [ "$mkcol_code" = "201" ]; then mkcol_made=true; fi
+  if $mkcol_made || [ "$(webdav_collection_code "$DF_URL/$nkey/" 0 doctor_curl_fs real)" = "404" ]; then
+    df_register T file "$nkey/n.txt"
+    df_register T dir "$nkey"
+    printf 'conduck-check nested probe\n' > "$tmp"
+    doctor_fs_write code real -T "$tmp" "$DF_URL/$nkey/n.txt"
+  else
+    code=""
+  fi
+  if [ -z "$code" ]; then
+    d_bad FILES_NESTED "could not confirm the probe folder was created or absent (MKCOL HTTP $mkcol_code). Left it untouched."
+    terr=$((terr+1))
+  elif [ "${code#2}" != "$code" ]; then
+    if doctor_fs_download_matches "$DF_URL/$nkey/n.txt" "$tmp"; then
       if $mkcol_made; then
         d_ok FILES_NESTED "nested folders supported (MKCOL + PUT + GET round-trip)"
       else
         d_ok FILES_NESTED "nested folders supported — MKCOL answered HTTP $mkcol_code, and the nested PUT + GET round-trip works anyway (this server creates the missing parent itself)"
       fi
       nested_ok=true
-    elif [ -z "$body" ]; then
-      d_bad FILES_NESTED "the nested PUT succeeded (HTTP $code), but reading the file back returned no bytes"; tfail=$((tfail+1))
     else
-      d_bad FILES_NESTED "the nested PUT succeeded (HTTP $code), but the file reads back with different content"; tfail=$((tfail+1))
+      d_bad FILES_NESTED "the nested PUT succeeded (HTTP $code), but GET did not return HTTP 200 with the same bytes"; tfail=$((tfail+1))
     fi
+  elif $wt_ok && [[ "$code" == 403 || "$code" == 405 || "$code" == 409 ]] \
+      && [[ "$mkcol_code" == 2?? || "$mkcol_code" == 403 || "$mkcol_code" == 405 || "$mkcol_code" == 501 ]]; then
+    DF_FLAT_UPLOAD=true
+    d_ok FILES_NESTED "nested PUT refused (HTTP $code) — Conduck can upload flat. The agent still has to create the reply folder."
   elif $mkcol_made; then
     d_bad FILES_NESTED "MKCOL created the folder, but a PUT inside it answered HTTP $code"; tfail=$((tfail+1))
   elif [ "$code" = "000" ] || [ "$mkcol_code" = "000" ]; then
     d_bad FILES_NESTED "no answer to the nested probe (MKCOL HTTP $mkcol_code, PUT HTTP $code) — transport trouble, not a capability verdict"
     tfail=$((tfail+1))
   else
-    d_bad FILES_NESTED "this server refuses to create folders (MKCOL answered HTTP $mkcol_code) and refused the nested PUT as well (HTTP $code)"
-    d_say FILES_NESTED "(Conduck names <conversation>/out-<nonce> for every reply that may return a file and"
-    d_say FILES_NESTED " creates neither segment — the agent does. A lane that cannot hold a two-segment path"
-    d_say FILES_NESTED " has no delivery route at all; there is no flat fallback.)"
+    d_bad FILES_NESTED "could not verify uploads (MKCOL HTTP $mkcol_code, nested PUT HTTP $code)"
     tfail=$((tfail+1))
   fi
 
@@ -568,11 +581,11 @@ PY
   # folder adds is the half that matters — with it, the control proves the answer
   # holds INSIDE a subfolder rather than only at the root.
   local control_ok=false lout
-  code=$(doctor_fs_code real -X PROPFIND -H 'Depth: 1' "$DF_URL/$akey/")
+  code=$(webdav_collection_code "$DF_URL/$akey/" 1 doctor_curl_fs real)
   case "$code" in
     404) control_ok=true; DF_ABSENCE_TRUSTED=true ;;
     207)
-      d_bad FILES_LISTING "PROPFIND answered 207 for a folder that cannot exist — this lane cannot say no"
+      d_bad FILES_LISTING "PROPFIND answered 207 for a folder that cannot exist without confirming that it is absent"
       d_say FILES_LISTING "(a catch-all answer makes every listing unfalsifiable: the app could neither prove a"
       d_say FILES_LISTING " reply's folder fresh before the turn nor trust what it reads back after one)"
       tfail=$((tfail+1)) ;;
@@ -581,10 +594,12 @@ PY
       d_say FILES_LISTING "(rclone serve webdav answers it; ngx_http_dav_module and stock Caddy file_server do not)"
       tfail=$((tfail+1)) ;;
     000) d_bad FILES_LISTING "no answer to PROPFIND — transport trouble, not a capability verdict"; tfail=$((tfail+1)) ;;
-    *)   d_bad FILES_LISTING "PROPFIND on a folder that cannot exist answered HTTP $code (expected a definite 404)"; tfail=$((tfail+1)) ;;
+    *)   d_bad FILES_LISTING "PROPFIND on a folder that cannot exist answered HTTP $code (expected a definite miss)"; tfail=$((tfail+1)) ;;
   esac
   if ! $control_ok; then
     :
+  elif $DF_FLAT_UPLOAD; then
+    d_ok FILES_LISTING "PROPFIND confirmed the missing folder. FILE_E2E checks the contents of the folder the agent creates."
   elif ! $nested_ok; then
     # FILES_NESTED already carries this lane's red; a second one for the same
     # missing folder would double-count the finding, and a GREEN here would
@@ -593,7 +608,7 @@ PY
   else
     lout=$(doctor_fs_lists_entry "$nkey" "n.txt")
     case "$lout" in
-      OK) d_ok FILES_LISTING "PROPFIND Depth: 1 lists a folder's contents in a body the app accepts, and a folder that cannot exist INSIDE that folder answers 404" ;;
+      OK) d_ok FILES_LISTING "PROPFIND Depth: 1 lists a folder's contents in a body the app accepts and reports a definite miss inside it" ;;
       MISSING)
         d_bad FILES_LISTING "PROPFIND Depth: 1 answered 207 but did not list the file that folder holds"
         d_say FILES_LISTING "(a folder the server cannot read into answers with only the collection itself —"
@@ -661,17 +676,18 @@ doctor_files_agent() {
   # Input rides the REAL lane shape: a per-conversation folder + the
   # <8hex>__<name> stored-key form. MKCOL unsupported -> the app's flat
   # fallback, and the doctor follows it.
-  df_register A dir "conduck-check-$DF_RUN"
   used_key="$ikey"
-  code=$(doctor_fs_write real -X MKCOL "$DF_URL/conduck-check-$DF_RUN/")
+  code=""
+  if ! $DF_FLAT_UPLOAD; then
+    doctor_fs_write code real -X MKCOL "$DF_URL/conduck-check-$DF_RUN/"
+  fi
   if [ "$code" = "201" ]; then
-    df_register A file "$ikey"
-    code=$(doctor_fs_write real -T "$tmp" "$DF_URL/$ikey")
+    df_register A dir "conduck-check-$DF_RUN"
   else
     used_key="conduck-check-$DF_RUN-${ih}__input-$DF_RUN.txt"
-    df_register A file "$used_key"
-    code=$(doctor_fs_write real -T "$tmp" "$DF_URL/$used_key")
   fi
+  df_register A file "$used_key"
+  doctor_fs_write code real -T "$tmp" "$DF_URL/$used_key"
   if [ "${code#2}" = "$code" ]; then
     # WebDAV upload failed — place the input directly on disk so the agent
     # tier can still produce evidence (independence from a broken transport).
@@ -681,6 +697,10 @@ doctor_files_agent() {
     # status is the only thing that separates them.
     local uwhy="HTTP $code"
     [ "$code" = "000" ] && uwhy="no answer"
+    if [ "$DOCTOR_FILE_TRANSPORT" = "PASS" ]; then
+      d_bad FILES_WRITE_THROUGH "the initial probe succeeded but uploading the agent's input failed ($uwhy)"
+      DOCTOR_FILE_TRANSPORT="FAIL"
+    fi
     # Revalidate the pin immediately before this direct write, same as the
     # freshness create: the entry check is several probes old by now.
     doctor_files_dir_ok || {
@@ -713,18 +733,14 @@ PY
 
   # BOTH segments of the box must be provably absent before the turn, or the run
   # measures nothing: a folder that already exists could be anyone's, and its
-  # contents could predate the request. Both are registered first anyway — the
-  # registry states INTENT, and a name that was never created answers its DELETE
-  # with a 404, which cleanup already reads as removed.
+  # contents could predate the request. Register neither until every preflight
+  # check passes: cleanup of a registered collection can recursively delete it.
   #
   # PROPFIND rather than a GET, because that is the verb the app finds a
   # returned file with, and a directory GET answers a different question on a
-  # server that renders indexes. A definite 404 is only meaningful once the
+  # server that renders indexes. A definite miss is only meaningful once the
   # negative control in tier 1 proved this lane CAN say no, so a disqualified
   # control is reported as itself rather than as a collision.
-  df_register A dir "$DF_BOX_OUTER"
-  df_register A dir "$DF_BOX"
-  df_register A file "$okey"
   if ! $DF_ABSENCE_TRUSTED; then
     d_bad FILE_COPY_BYTES "this server's listing route never proved it can report a folder ABSENT, so a fresh one could not be witnessed"
     d_say FILE_COPY_BYTES "(see FILES_LISTING — no agent turn was sent, because a folder this run cannot prove empty"
@@ -732,11 +748,11 @@ PY
     DOCTOR_FILE_ACCESS="ERROR"; rm -f "$tmp" 2>/dev/null; return 0
   fi
   for dir in "$DF_BOX_OUTER" "$DF_BOX"; do
-    code=$(doctor_fs_code real -X PROPFIND -H 'Depth: 0' "$DF_URL/$dir/")
+    code=$(webdav_collection_code "$DF_URL/$dir/" 0 doctor_curl_fs real)
     case "$code" in
       404) ;;
       2??)
-        d_bad FILE_COPY_BYTES "the randomized folder $dir already exists before the turn — collision, refusing"
+        d_bad FILE_COPY_BYTES "the randomized folder $dir was not confirmed absent before the turn (HTTP $code) — refusing"
         DOCTOR_FILE_ACCESS="ERROR"; rm -f "$tmp" 2>/dev/null; return 0 ;;
       *)
         d_bad FILE_COPY_BYTES "PROPFIND on the reply's folder answered HTTP $code before the turn — cannot prove it fresh"
@@ -794,6 +810,9 @@ PY
   say "  The file sentinel — one real turn against model '$(safe_display "$MODELS_FIRST_ID" 60)': the agent must create"
   say "  the two-part folder this turn names and copy a small input file into it. Agents can be slow;"
   say "  I wait up to 5 minutes…"
+  df_register A dir "$DF_BOX_OUTER"
+  df_register A dir "$DF_BOX"
+  df_register A file "$okey"
   DF_AGENT_RAN=true
   local turn_ok=false shape_reason=""
   if doctor_chat_eval "$payload"; then turn_ok=true; else shape_reason="$DCE_REASON"; fi
@@ -854,12 +873,16 @@ PY
         # Discoverable at the app's moment — now the byte-faithful download.
         # A separate step on purpose: the app's landing probe is a listing, so
         # the full GET proves fidelity without claiming to BE landing behavior.
-        local dl; dl=$(doctor_curl_fs real "$DF_URL/$okey" 2>/dev/null) || dl=""
-        if [ "$dl" = "$content" ]; then
+        # With flat uploads the transport probe could not create a parent.
+        # Repeat its negative control inside the agent's actual parent.
+        if $DF_FLAT_UPLOAD && [ "$(webdav_collection_code "$DF_URL/$DF_BOX_OUTER/absent-$ih/" 1 doctor_curl_fs real)" != "404" ]; then
+          d_bad FILE_E2E "PROPFIND could not confirm a missing sibling of the agent's reply folder"
+          DOCTOR_FILE_E2E="FAIL"
+        elif doctor_fs_download_matches "$DF_URL/$okey" "$tmp"; then
           d_ok FILE_E2E "the reply's folder listed the output the instant the reply landed, and it downloads byte-faithful"
           DOCTOR_FILE_E2E="PASS"
         else
-          d_bad FILE_E2E "the listing named the file, but the downloaded bytes differ from the on-disk output"
+          d_bad FILE_E2E "the listing named the file, but GET did not return HTTP 200 with the exact on-disk bytes"
           DOCTOR_FILE_E2E="FAIL"
         fi ;;
       MISSING)
@@ -1306,7 +1329,7 @@ run_doctor_files() {
   say "  sentinel into it), file_e2e (the app-shaped immediate delivery probe). This is the one"
   say "  adapter-check profile that MUTATES: small conduck-check-* files and folders are written to"
   say "  and removed from the shared folder."
-  DF_RUN=$(python3 -c 'import secrets; print(secrets.token_hex(4))' 2>/dev/null)
+  DF_RUN=$(python3 -c 'import secrets; print(secrets.token_hex(16))' 2>/dev/null)
   if [ -z "$DF_RUN" ]; then
     d_bad FILES_CONFIG "could not generate a run nonce (python3 failed)"
     DOCTOR_FILE_TRANSPORT="ERROR"; return 0

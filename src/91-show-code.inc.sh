@@ -518,6 +518,10 @@ show_qr_assert_mapping() { # show_qr_assert_mapping <host-lc> <https-port> <loca
     note "live:     no live mapping for $host:$port"
     return 1
   fi
+  if [ "$proxy" = "<shared>" ]; then
+    bad "The $label needs a dedicated root route. Check the names and paths on port $port in 'tailscale serve status'."
+    return 1
+  fi
   if [ "$proxy" != "$wantproxy" ] || [ "$verb" != "$wantverb" ]; then
     bad "The $label's exposure changed since this profile was saved."
     note "expected: $host:$port → $wantproxy ($wantverb)"

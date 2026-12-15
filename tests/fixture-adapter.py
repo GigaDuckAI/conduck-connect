@@ -91,6 +91,7 @@ Modes ("good" behavior unless listed):
     decline-wrong-code   declines a current-turn image with 400 but NO code field
     decline-other-code   declines a current-turn image with 400 + a WRONG code
     error-missing-type   error bodies omit the "type" field
+    error-nan            unknown-model decline contains a non-JSON number
     wrong-content-type   chat 200 responses carry Content-Type: text/plain
     wrong-content-type-models  /v1/models 200 carries Content-Type: text/plain
     empty-content        chat replies with "content": ""
@@ -575,6 +576,8 @@ def make_handler(mode, token, models):
             e = {"message": message, "type": etype}
             if mode == "error-missing-type":
                 del e["type"]
+            if mode == "error-nan" and code == "model_not_found":
+                e["extra"] = float("nan")
             if code:
                 e["code"] = code
             self.reject_hygiene()

@@ -113,7 +113,7 @@ Checks send real requests, which may use paid model quota, but don't change your
 
 The source is the numbered modules in [`src/`](src/), joined in `src/manifest.txt` order into the generated `conduck-connect.sh`. Edit a module, never the root script — CI rejects drift. See [CONTRIBUTING.md](CONTRIBUTING.md) before changing the tool.
 
-**Release boundary.** Quick start downloads the latest published release, not `main`. This checkout's source is at `v0.17.0`. The [releases page](https://github.com/gigaduckai/conduck-connect/releases) is the authority on what users can download.
+**Release boundary.** Quick start downloads the latest published release, not `main`. This checkout's source is at `v0.17.1`. The [releases page](https://github.com/gigaduckai/conduck-connect/releases) is the authority on what users can download.
 
 Questions and setup help: [Conduck Discord](https://conduck.com/discord/). Bugs: GitHub issues. Security issues: privately via [SECURITY.md](SECURITY.md).
 

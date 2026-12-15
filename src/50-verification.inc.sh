@@ -33,7 +33,14 @@ curl_gw() { # curl_gw <curl args…>
   # a secret nor make curl read/write files absent from our effects manifest.
   # Diagnostics additionally refuse ALL proxy environment variables because
   # they promise "direct to the server you gave me, nothing else".
-  if $DOCTOR || $COMPAT; then extra+=(--noproxy '*'); fi
+  # A LAN URL can also be the final setup URL. Keep unencrypted credentials
+  # out of a system proxy even after the diagnostic flags have been cleared.
+  local arg
+  for arg in "$@"; do
+    if $DOCTOR || $COMPAT || [[ "$arg" == [Hh][Tt][Tt][Pp]://* ]]; then
+      extra+=(--noproxy '*'); break
+    fi
+  done
   # ${extra[@]+…} guard: expanding an empty array under `set -u` is an error in bash 3.2.
   if [ "$GW_AUTH" = "bearer" ]; then
     credential_value_safe "$GW_TOKEN" || return 2
@@ -180,6 +187,10 @@ sys.exit(0 if ids else 5)' 2>/dev/null)
 curl_fs_with_timeout() { # curl_fs_with_timeout <max-seconds> <curl args…>
   local max_time="$1"; shift
   credential_value_safe "$FS_CRED" || return 2
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == [Hh][Tt][Tt][Pp]://* ]]; then set -- --noproxy '*' "$@"; break; fi
+  done
   local cred="$FS_CRED"; cred="${cred//\\/\\\\}"; cred="${cred//\"/\\\"}"   # curl-config quoting
   printf 'user = "conduck:%s"\n' "$cred" \
     | curl -q -sS --max-time "$max_time" --config - "$@"
@@ -332,11 +343,8 @@ gw_403_route_note() { # reads GW_AUTH / GW_LOCAL_PORT / MODELS_CURL_RC / MODELS_
   # consults only "localhost", this machine's hostname, and the .localhost/.local/
   # .internal suffixes). Sending the operator to a setting that changes nothing is the
   # same defect as blaming a token they never configured, so it is disarmed by name.
-  # The second cure is real for the same source reason: the middleware skips the Host
-  # check entirely when the listening address is not loopback.
-  note "OLLAMA_ORIGINS does not help here — it sets browser CORS, not this check. Ollama does skip the"
-  note "check when it listens on a non-loopback address (OLLAMA_HOST=0.0.0.0), which also opens that port"
-  note "to everything that can reach this machine — so rewriting Host on the front is the safer of the two."
+  note "OLLAMA_ORIGINS controls browser CORS. It cannot change this check."
+  note "Keep Ollama on loopback and use a private network or an authenticated reverse proxy."
 }
 
 # A 5xx on a KEYLESS run is not reliably a server fault. Some servers mishandle a MISSING

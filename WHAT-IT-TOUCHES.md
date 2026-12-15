@@ -100,6 +100,15 @@ It stops and deletes that gateway's file server, closes the Tailscale Serve and 
 
 `--list` also reports file servers with **no saved setup behind them** — the residue of a gateway removed by hand — with the `--forget` line for each. Two legacy names carry no gateway id (`conduck-files.service`, `ai.gigaduck.conduck-fileserver.plist`); those cannot be attributed to a setup, so they are reported and never removed for you. Use the recipe below on those.
 
+A Tailscale port can serve several names or paths. The wizard only reuses,
+changes or closes a mapping with a single root (`/`) handler on a dedicated
+port. It leaves shared ports and their pending cleanup records in place.
+A public Funnel setting reserves the port even if its web handler is gone.
+When switching a gateway to private, setup checks that public access is off
+before adding a private route.
+If a shared public route still reaches your gateway or file server, review
+`tailscale funnel status` before changing anything on that port.
+
 ### By hand
 
 Use this when you cannot run the script, or when `--forget` reported something it could not prove it removed. `<id>` is the gateway id — the `<id>` in `profile-<id>.json`.
@@ -204,14 +213,19 @@ roll those independent changes back.
 
 The script's own HTTP probes go **only** to the gateway and file server you
 name. Every curl call ignores curl configuration files. The two diagnostic
-commands refuse proxy environment variables outright, and every loopback
-(`127.0.0.1`) probe bypasses them too — an `$http_proxy` in your shell can
-neither receive a token nor forge an "it's up" answer about a local service.
-Setup's requests to the public gateway URL you gave do honour your system proxy
-settings, as any HTTPS client would. Gateway model/chat requests send
+commands bypass proxy environment variables. Setup and verification also
+bypass proxies for plain HTTP gateway and file-server requests, so an
+`$http_proxy` in your shell cannot receive their credentials. Setup still
+honours your system proxy settings for public HTTPS requests.
+Gateway model/chat requests send
 `Accept: application/json`. No address you give may carry `user:pass@`
 credentials: the wizard, both checks, and the saved-profile reader all refuse
 one, so a password can never end up inside a routing field or the setup code.
+
+When a successful check continues into setup, a LAN address keeps its host,
+port and base path. The automatic tunnel options forward to `127.0.0.1` on
+this computer. If you checked `localhost`, setup asks before using that
+IPv4 address because IPv6 can reach a different service on the same port.
 
 An address you give may be a plain `http://` one when it is a local-network
 address — a loopback or private IP literal, an IPv6 ULA or link-local literal, or

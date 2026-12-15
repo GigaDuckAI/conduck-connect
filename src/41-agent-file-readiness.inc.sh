@@ -49,6 +49,7 @@ HERMES_RECALL_DECLINED=false
 # transfer, on a run that may have declined the file lane outright.
 HERMES_RECALL_MANUAL_OFFERED=false
 HERMES_ANALYSIS_STATUS=""
+HERMES_ANALYSIS_PREVIEW=""
 HERMES_ANALYSIS_REASONS=()
 HERMES_ANALYSIS_CHANGES=()
 # One entry per HERMES_ANALYSIS_CHANGES entry, in the same order: `cwd` or
@@ -112,26 +113,35 @@ hermes_residual_state_note() {
   fi
 }
 
-# hermes_config_analysis <config> <workspace> [analyze|recall|apply|apply-recall] [approved-scope-json]
+# hermes_config_analysis <config> <workspace> [analyze|recall|apply|apply-recall] [approved-scope-json] [preview-digest]
 # `recall` classifies only the API-server recall scope (no workspace needed).
 # `apply-recall` removes ONLY the approved recall entries — it never touches
 # terminal.cwd or the file toolset. The 4th argument is the exact api_server
-# list the operator was shown when approving; a mismatch refuses the write, so
-# an edit made between the preview and the yes can never be silently overwritten.
+# list the operator was shown when approving. File readiness also binds the
+# full configuration and proposed changes to its final confirmation prompt.
 hermes_config_analysis() {
-  python3 - "$1" "$2" "${3:-analyze}" ${4+"$4"} <<'PY'
-import json, os, re, stat, sys, tempfile
+  python3 - "$1" "$2" "${3:-analyze}" ${4+"$4"} ${5+"$5"} <<'PY'
+import hashlib, json, os, re, stat, sys, tempfile
 
 path, workspace, action = sys.argv[1:4]
-scope_expect = sys.argv[4] if len(sys.argv) > 4 else None
+scope_expect = (sys.argv[4] or None) if len(sys.argv) > 4 else None
+preview_expect = sys.argv[5] if len(sys.argv) > 5 else None
 recall_only = action in ("recall", "apply-recall")
 workspace = os.path.realpath(os.path.expanduser(workspace))
 if os.path.lexists(path) and os.path.islink(path):
     print("status\tmanual")
     print("reason\tconfig.yaml is a symlink; refusing to edit through it")
     sys.exit(0)
+def read_source():
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
 try:
-    raw = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+    source = read_source()
+    raw = (source or b"").decode("utf-8")
 except Exception as exc:
     print("status\tmanual")
     print("reason\tcould not read config.yaml: %s" % type(exc).__name__)
@@ -882,7 +892,15 @@ if not changes:
     else:
         print("reason\tfile toolset is not explicitly restricted and terminal.cwd matches the shared folder")
     sys.exit(0)
+# A missing file and an empty file are distinct. Include the changes too:
+# resolving a workspace can give a different result with identical YAML.
+preview = hashlib.sha256(b"missing" if source is None else b"file:" + source)
+preview.update(b"\0" + json.dumps(changes).encode("utf-8"))
+if preview_expect is not None and preview_expect != preview.hexdigest():
+    print("status\tstale")
+    sys.exit(0)
 if action not in ("apply", "apply-recall"):
+    print("preview\t" + preview.hexdigest())
     print("status\tfix")
     # The kind rides beside the text, one per change and in the same order, so
     # the shell can say what each change REACHES without matching its own prose.
@@ -894,6 +912,13 @@ if action not in ("apply", "apply-recall"):
         print("change_kind\t" + kind)
         print("change\t" + change)
     sys.exit(0)
+
+def insert_yaml_line(src, index, line):
+    # splitlines(True) preserves a missing final newline. Inserting a list
+    # item or child key at EOF must not append it to the preceding scalar.
+    if index and not src[index - 1].endswith(("\n", "\r")):
+        src[index - 1] += "\n"
+    src.insert(index, line)
 
 def ensure_terminal(src):
     st, start, end = top_section("terminal", src)
@@ -908,7 +933,7 @@ def ensure_terminal(src):
     cst, i, value, indent, cend = child("terminal", "cwd", src)
     if cst == "MISSING":
         child_indent = indent if indent is not None else 2
-        src.insert(start + 1, " " * child_indent + "cwd: %s\n" % q)
+        insert_yaml_line(src, start + 1, " " * child_indent + "cwd: %s\n" % q)
     elif cst == "OK":
         src[i] = " " * indent + "cwd: %s\n" % q
     else:
@@ -954,22 +979,33 @@ def ensure_api_file(src):
         src[i] = prefix + json.dumps(vals + ["file"]) + "\n"
     else:
         item_indent = meta[4] if len(meta) > 4 and meta[4] is not None else indent + 2
-        src.insert(end, " " * item_indent + "- file\n")
+        insert_yaml_line(src, end, " " * item_indent + "- file\n")
     return src
 
 try:
     # Order matters: remove first, then add, then one atomic write. Each step
     # re-parses the buffer it is handed, so an insertion above the toolset key
     # cannot leave a later step editing a stale line number.
-    if not recall_only:
+    changed = {kind for kind, _ in changes}
+    if "cwd" in changed:
         lines = ensure_terminal(lines)
     if remove_targets:
         lines = remove_recall_entries(lines, remove_targets, pvals)
-    if not recall_only and any(kind == "toolset" for kind, _ in changes):
+    if not recall_only and "toolset" in changed:
         lines = ensure_api_file(lines)
     data = "".join(lines)
+    # Check the serialized result before replacing a working configuration.
+    # Parsing the list of fragments alone would miss joined YAML lines.
+    lines = data.splitlines(True)
+    if "cwd" in changed and scalar("terminal", "cwd") != ("OK", workspace):
+        raise ValueError("rendered terminal.cwd does not match the approved path")
+    if "toolset" in changed:
+        st, vals, _ = sequence("platform_toolsets", "api_server")
+        if st != "OK" or vals != want:
+            raise ValueError("rendered toolsets do not match the approved list")
     parent = os.path.dirname(path)
-    os.makedirs(parent, exist_ok=True)
+    os.umask(0o077)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
     mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else 0o600
     fd, tmp = tempfile.mkstemp(prefix=".conduck-config.", dir=parent)
     try:
@@ -977,6 +1013,8 @@ try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(data)
             f.flush(); os.fsync(f.fileno())
+        if os.path.islink(path) or read_source() != source:
+            raise ValueError("config changed while preparing the edit")
         os.replace(tmp, path)
     except Exception:
         try: os.unlink(tmp)
@@ -1019,6 +1057,7 @@ hermes_analysis_read() { # hermes_analysis_read <config> <workspace> <action> [a
   local tab line
   tab=$(printf '\t')
   HERMES_ANALYSIS_STATUS=""; HERMES_ANALYSIS_REASONS=(); HERMES_ANALYSIS_CHANGES=()
+  HERMES_ANALYSIS_PREVIEW=""
   # Re-armed on every read for the same reason HERMES_RECALL_SNAPSHOT is: one run
   # reads more than one config, and a kind list left over from an earlier read
   # would describe the reach of somebody else's change.
@@ -1030,6 +1069,7 @@ hermes_analysis_read() { # hermes_analysis_read <config> <workspace> <action> [a
   while IFS= read -r line; do
     case "$line" in
       "status$tab"*)       HERMES_ANALYSIS_STATUS="${line#status$tab}" ;;
+      "preview$tab"*)      HERMES_ANALYSIS_PREVIEW="${line#preview$tab}" ;;
       "reason$tab"*)       HERMES_ANALYSIS_REASONS+=("${line#reason$tab}") ;;
       "change_kind$tab"*)  HERMES_ANALYSIS_CHANGE_KINDS+=("${line#change_kind$tab}") ;;
       "change$tab"*)       HERMES_ANALYSIS_CHANGES+=("${line#change$tab}") ;;
@@ -1507,8 +1547,13 @@ hermes_file_readiness_step() { # hermes_file_readiness_step <workspace>
     return 1
   fi
   mutate_guard "edit only terminal.cwd / platform_toolsets.api_server in $cfg" || return 1
-  status=$(hermes_config_analysis "$cfg" "$workspace" apply ${approved_scope:+"$approved_scope"} \
+  status=$(hermes_config_analysis "$cfg" "$workspace" apply "$approved_scope" "$HERMES_ANALYSIS_PREVIEW" \
     | awk -F '\t' '$1=="status"{print $2; exit}')
+  if [ "$status" = "stale" ]; then
+    warn "The Hermes edit no longer matches the preview. Nothing was written."
+    note "Run setup again to review the current changes."
+    return 1
+  fi
   if [ "$status" != "applied" ]; then
     warn "The Hermes config edit could not be applied safely — leaving the file lane out."
     return 1
@@ -1589,11 +1634,19 @@ if state == "missing":
 else:
     new = old[:old.index(BEGIN)] + block + old[old.index(END)+len(END):]
 try:
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    mode = os.stat(target).st_mode & 0o777 if os.path.exists(target) else 0o644
+    # Guidance can create the shared directory before the unit writer runs.
+    # Restrict intermediate directories too. Existing ones keep their modes.
+    previous_mask = os.umask(0o077)
+    try:
+        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    finally:
+        os.umask(previous_mask)
+    mode = os.stat(target).st_mode & 0o777 if os.path.exists(target) else None
     tmp = target + ".conduck-tmp-%d" % os.getpid()
-    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600 if mode is not None else 0o644)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
+        if mode is not None:
+            os.fchmod(f.fileno(), mode)
         f.write(new); f.flush(); os.fsync(f.fileno())
     os.replace(tmp, target)
 except Exception:
@@ -1826,8 +1879,7 @@ agent_probe_cleanup_file() { # agent_probe_cleanup_file <exact-key>
 # to once the lane has already demonstrated the verb.
 agent_probe_directory_absent() { # agent_probe_directory_absent <exact-dir-key>
   local code
-  code=$(curl_fs_with_timeout 1 -X PROPFIND -H 'Depth: 0' \
-    -o /dev/null -w '%{http_code}' "$FS_URL/$1/" 2>/dev/null || true)
+  code=$(webdav_collection_code "$FS_URL/$1/" 0 curl_fs_with_timeout 1)
   [ "$code" = "404" ]
 }
 
@@ -1979,8 +2031,8 @@ agent_probe_abandon_registry() { # no registered remote target was created
 #     it to `URL(string:)`, which refuses non-RFC-3986 references; refusing is
 #     the safe direction for a checker that must never accept more than the app.
 #
-# Verdict on stdout, one token: PRESENT | ABSENT | REFUSED:<reason>, where the
-# reasons are `FileTransferListingRefusal`'s own case names.
+# An absent ENTRY in a listing is different from a missing COLLECTION. Only
+# the latter mode may report MISS, under the app's smaller 16 KiB body cap.
 STRICT_LISTING_MIRROR=$(cat <<'PY'
 import os
 import sys
@@ -1988,7 +2040,8 @@ import unicodedata
 import xml.parsers.expat as expat
 from urllib.parse import unquote, urljoin, urlsplit
 
-MAX_BYTES = 262144   # FileServerClient.listingMaxBytes (256 KiB)
+probe_missing = os.environ.get("SLV_MODE") == "collection"
+MAX_BYTES = 16384 if probe_missing else 262144  # absenceWitnessMaxBytes / listingMaxBytes
 MAX_ENTRIES = 200    # FileServerClient.listingMaxEntries
 MAX_DEPTH = 32       # StrictListingParserDelegate.maxElementDepth
 
@@ -2114,7 +2167,7 @@ class StrictListing(object):
         self.stack = []
         self.href_count = 0
         self.href = ""
-        self.resource_status_is_2xx = True
+        self.resource_status = None
         self.usable_propstats = 0
         self.is_directory = False
         self.propstat_status_is_2xx = False
@@ -2127,14 +2180,12 @@ class StrictListing(object):
         return element.rsplit(":", 1)[-1].lower()
 
     @staticmethod
-    def status_is_2xx(line):
-        """Whether a <status> line (HTTP/1.1 200 OK) reports success. Anything
-        unparseable is NOT success — a status nobody can read is not permission
-        to emit the row it covers."""
+    def status_code(line):
+        """Zero marks an unreadable status, never success or a definite miss."""
         for field in line.split(" "):
             if len(field) == 3 and all("0" <= ch <= "9" for ch in field):
-                return 200 <= int(field) <= 299
-        return False
+                return int(field)
+        return 0
 
     def start(self, element, _attributes):
         local = self.local_name(element)
@@ -2148,7 +2199,7 @@ class StrictListing(object):
         if local == "response" and len(self.stack) == 2:
             self.href_count = 0
             self.href = ""
-            self.resource_status_is_2xx = True
+            self.resource_status = None
             self.usable_propstats = 0
             self.is_directory = False
         elif local == "propstat":
@@ -2179,9 +2230,11 @@ class StrictListing(object):
             self.href_count += 1
             self.href = text
         elif local == "status" and parent == "propstat":
-            self.propstat_status_is_2xx = self.status_is_2xx(text)
+            self.propstat_status_is_2xx = 200 <= self.status_code(text) <= 299
         elif local == "status" and parent == "response":
-            self.resource_status_is_2xx = self.status_is_2xx(text)
+            if probe_missing and self.resource_status is not None:
+                raise Refused("malformedBody")
+            self.resource_status = self.status_code(text)
         elif local == "propstat":
             # Properties count only when the server said they were found.
             if self.propstat_status_is_2xx:
@@ -2198,7 +2251,9 @@ class StrictListing(object):
                 self.is_directory,
                 # No propstat at all means the response stated nothing about the
                 # resource, which is not evidence that it is there.
-                self.resource_status_is_2xx and self.usable_propstats > 0))
+                (self.resource_status is None or 200 <= self.resource_status <= 299)
+                and self.usable_propstats > 0,
+                self.resource_status))
         elif local == "response":
             # A <response> anywhere but directly under <multistatus> REFUSES the
             # document. RFC 4918 puts it exactly one level down, so a deeper one
@@ -2244,6 +2299,15 @@ except expat.ExpatError:
 if not listing.saw_multistatus:
     verdict("REFUSED:malformedBody")
 
+if probe_missing:
+    # FileServerClient.multistatusWitnessesAbsence. A property can be
+    # missing on a collection that exists, so only its own status counts.
+    if len(listing.responses) == 1:
+        href, _, _, status = listing.responses[0]
+        if status in (404, 410) and resolve(href) is SELF_ROW:
+            verdict("MISS")
+    verdict("UNPROVEN")
+
 
 def one_name(text):
     """A name reduced to the single form every comparison here uses.
@@ -2261,7 +2325,7 @@ def one_name(text):
 
 entries = []
 seen = set()
-for href, is_directory, is_usable in listing.responses:
+for href, is_directory, is_usable, _ in listing.responses:
     resolved = resolve(href)
     if resolved is None:
         verdict("REFUSED:entryOutsideCollection")
@@ -2289,11 +2353,32 @@ PY
 # it" would blame the file server for this machine.
 strict_listing_verdict() {
   local out
-  out=$(SLV_URL="$1" SLV_WANT="$2" python3 -c "$STRICT_LISTING_MIRROR" 2>/dev/null) || out=""
+  out=$(SLV_MODE=listing SLV_URL="$1" SLV_WANT="$2" python3 -c "$STRICT_LISTING_MIRROR" 2>/dev/null) || out=""
   case "$out" in
     PRESENT|ABSENT|REFUSED:*) printf '%s' "$out" ;;
     *) printf 'REFUSED:harness' ;;
   esac
+}
+
+# Both setup and --files use the same test for an absent collection. Keep
+# the caller's own curl wrapper for its credentials, timeout and proxy policy.
+# Normalize ONLY a proven multistatus miss to 404. Other statuses pass through.
+webdav_collection_code() { # <url> <depth> <curl wrapper> <wrapper args…>
+  local url="$1" depth="$2" body code verdict rc=0
+  shift 2
+  body=$(mktemp "${TMPDIR:-/tmp}/conduck-collection.XXXXXX" 2>/dev/null) || { printf '000'; return 0; }
+  code=$("$@" -X PROPFIND -H "Depth: $depth" --max-filesize 16384 \
+    -o "$body" -w '%{http_code}' "$url" 2>/dev/null) || rc=$?
+  if [ "$rc" != "0" ]; then
+    # An oversized 404 page still has an authoritative status line.
+    if [ "$rc" != "63" ] || [ "$code" != "404" ]; then code=000; fi
+  elif [ "$code" = "207" ]; then
+    verdict=$(SLV_MODE=collection SLV_URL="$url" SLV_WANT="" \
+      python3 -c "$STRICT_LISTING_MIRROR" < "$body" 2>/dev/null) || verdict=""
+    [ "$verdict" != "MISS" ] || code=404
+  fi
+  rm -f "$body" 2>/dev/null
+  printf '%s' "${code:-000}"
 }
 
 # The other half of the canary, and the half a byte comparison cannot supply:
@@ -2478,8 +2563,7 @@ agent_file_probe() {
   # rather than merging them, because "that name is taken" and "this server does
   # not do WebDAV listings" send an operator to completely different places.
   for dir in "$dirkey" "$boxkey"; do
-    code=$(curl_fs_with_timeout 5 -X PROPFIND -H 'Depth: 0' \
-      -o /dev/null -w '%{http_code}' "$FS_URL/$dir/" 2>/dev/null || true)
+    code=$(webdav_collection_code "$FS_URL/$dir/" 0 curl_fs_with_timeout 5)
     case "$code" in
       404) ;;
       2??)

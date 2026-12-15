@@ -78,7 +78,7 @@ lift "$UT" priv_prefix linux_install_cmd preflight run_step mutate_guard \
            setup_lock_proc_sig setup_lock_holder_state setup_lock_acquire setup_lock_release \
            saved_profile_exists choose_main_action json_query
 lift "$EX" ts_priv_retry tailscale_expose ts_unmap sweep_stale_public_funnels \
-           ts_target_for_port snapshot_port is_quick_tunnel_url
+           ts_target_for_port ts_port_unchanged snapshot_port is_quick_tunnel_url
 lift "$FL" setup_file_lane fs_linger_enabled_linux fs_report_linger_linux
 # The one-liner setters/accessors sit BETWEEN column-0 `}` lines, so the sed lift
 # takes the whole run in one bite. Named here for what they bring, not for elegance:
@@ -371,6 +371,7 @@ file_lane_guard_out() { # file_lane_guard_out <systemctl yes/no> <show-environme
     write_fs_unit_linux() { printf 'REACHED write_fs_unit_linux\n'; return 0; }
     write_fs_unit_mac()   { return 0; }
     tailscale_dns_name()  { printf 'host.example.ts.net'; }
+    ts_targets()          { :; }
     ts_port_for_backend() { printf ''; }
     pick_public_port()    { printf 'REACHED pick_public_port\n'; return 1; }
     drop_file_lane()      { FS_CRED=""; FS_URL=""; }
@@ -613,7 +614,7 @@ test_ts_priv_retry() {
 
 # The retry offer reached through its real callers, with `tailscale` refusing.
 expose_out() { # expose_out <uid> <sudo|doas|none> <accept y/n> <before> <after> [demote]
-  local uid="$1" privtool="$2" accept="$3" before="$4" after="$5" demote="${6:-no}"
+  local uid="$1" privtool="$2" accept="$3" before="$4" after="$5" simulate_demote="${6:-no}"
   (
     BOLD=""; RESET=""; DRY_RUN=false; REUSE_ONLY=false
     APPLIED=(); FS_APPLIED=(); TS_STATE_KNOWN=true
@@ -638,8 +639,18 @@ expose_out() { # expose_out <uid> <sudo|doas|none> <accept y/n> <before> <after>
     # Tailscale refuses everything — the whole point of this path.
     tailscale() { printf 'tailscale refused: %s\n' "$*" >&2; return 1; }
     # The post-attempt re-read lands on whatever state the case declares.
-    ts_targets() { TS_PORTS=(); [ -n "$after" ] && TS_PORTS=("$after"); }
-    [ "$demote" = yes ] && TS_PORTS=("443"$'\t'"funnel"$'\t'"http://127.0.0.1:8080")
+    local reads=0
+    ts_targets() {
+      reads=$((reads + 1))
+      [ "$reads" -ne 1 ] || return 0 # original state at confirmation
+      if [ "$simulate_demote" = yes ]; then
+        # A refused off, a successful manual retry, then the private remap.
+        [ "$reads" -ne 2 ] || return 0
+        if [ "$reads" = 3 ]; then TS_PORTS=(); return 0; fi
+      fi
+      TS_PORTS=(); [ -n "$after" ] && TS_PORTS=("$after")
+    }
+    [ "$simulate_demote" = yes ] && TS_PORTS=("443"$'\t'"funnel"$'\t'"http://127.0.0.1:8080")
     tailscale_expose 443 8080 false gateway
     printf 'rc=%s\n' "$?"
   ) 2>/dev/null
@@ -677,13 +688,15 @@ test_expose_retry() {
     "$out" "RETRY: tailscale serve --bg --https=443 http://127.0.0.1:8080"
   expect_has "expose: no escalator says to use a root shell" "$out" "run it from a root shell"
 
-  # funnel→serve flip: the demote must be prefixed too, or the port stays public.
+  # Never concatenate these retries. Off must succeed before offering Serve.
   out=$(expose_out 1000 sudo y "" "$mapped" yes)
-  expect_has "expose: a funnel→serve flip prefixes the demote AND the remap" \
-    "$out" "RETRY: sudo tailscale funnel --https=443 off; sudo tailscale serve --bg --https=443 http://127.0.0.1:8080"
+  expect_has "expose: demotion retry uses sudo" "$out" "RETRY: sudo tailscale funnel --https=443 off"
+  expect_lacks "expose: a failed off cannot blindly run Serve" "$out" "off; sudo tailscale serve"
+  expect_has "expose: only offer a private remap after checking off" \
+    "$out" "RETRY: sudo tailscale serve --bg --https=443 http://127.0.0.1:8080"
   out=$(expose_out 1000 none y "" "$mapped" yes)
-  expect_has "expose: a flip with no escalator stays bare in both halves" \
-    "$out" "RETRY: tailscale funnel --https=443 off; tailscale serve --bg --https=443 http://127.0.0.1:8080"
+  expect_has "expose: with no escalator demotion stays bare" "$out" "RETRY: tailscale funnel --https=443 off"
+  expect_has "expose: with no escalator remap stays bare" "$out" "RETRY: tailscale serve --bg --https=443 http://127.0.0.1:8080"
 }
 
 unmap_out() { # unmap_out <uid> <sudo|doas|none>
@@ -706,7 +719,12 @@ unmap_out() { # unmap_out <uid> <sudo|doas|none>
     }
     print_and_wait() { printf 'ACTION: %s\nWHY: %s\nRETRY: %s\n' "$1" "$2" "$3"; return 0; }
     tailscale() { return 1; }
-    ts_targets() { TS_PORTS=(); }
+    FS_LOCAL_PORT=8080
+    local reread=false
+    ts_targets() {
+      TS_PORTS=()
+      if ! $reread; then reread=true; TS_PORTS=($'8443\tserve\thttp://127.0.0.1:8080'); fi
+    }
     ts_unmap 8443 serve
   ) 2>&1
 }
@@ -746,9 +764,184 @@ sweep_out() { # sweep_out <uid> <sudo|doas|none>
     }
     print_and_wait() { printf 'ACTION: %s\nWHY: %s\nRETRY: %s\n' "$1" "$2" "$3"; return 0; }
     tailscale() { return 1; }
-    ts_targets() { TS_PORTS=(); }
+    local reread=false
+    ts_targets() {
+      if ! $reread; then reread=true; return 0; fi
+      TS_PORTS=()
+    }
     sweep_stale_public_funnels 8080 443 host.example.ts.net
   ) 2>&1
+}
+
+checked_route_out() {
+    lift "$MN" prepare_setup_from_check explain_checked_localhost
+    lift "$UT" url_has_userinfo url_is_loopback_host
+    lift "$ROOT/src/60-check-adapter.inc.sh" doctor_accept_url doctor_target_is_loopback
+    lift "$ROOT/src/50-verification.inc.sh" curl_gw curl_fs_with_timeout gw_loopback_base \
+      gw_403_route_note gw_answers_on_loopback
+    lift "$FL" credential_value_safe
+    note() { :; }
+    warn() { :; }
+    confirm() { "$allow"; }
+    curl() {
+      local header=""
+      IFS= read -r header
+      case "$header" in *example-credential*) ;; *) printf 'missing credential\n'; return 1 ;; esac
+      case " $* " in
+        *" --noproxy * "*) printf 'direct %s\n' "${!#}" ;;
+        *) printf 'system %s\n' "${!#}" ;;
+      esac
+    }
+    DOCTOR=false COMPAT=false GW_AUTH=bearer GW_TOKEN=example-credential FS_CRED=example-credential
+    MODELS_HTTP_CODE=403 MODELS_CURL_RC=0 allow=false
+    for kind in server adapter; do
+      for url in http://192.168.10.11:8080/a http://server.local:8080/a 'http://[fd00::2]:8080/a' \
+                 'http://[::1]:8080/a' http://127.0.0.2:8080/a http://localhost:8080/a; do
+        GW_URL=$(doctor_accept_url "$url") || exit 1
+        GW_LOCAL_PORT=9999
+        prepare_setup_from_check "$kind"
+        [ "$GW_URL" = "$url" ] && [ -z "$(gw_loopback_base)" ] && [ -z "$CHECKED_PATH_PREFIX" ] || exit 1
+        gw_403_route_note
+      done
+      allow=true
+      for url in http://127.0.0.1:8080/prefix http://localhost:8080/prefix; do
+        GW_URL="$url"; prepare_setup_from_check "$kind"
+        [ -z "$GW_URL" ] && [ "$(gw_loopback_base)" = http://127.0.0.1:8080/prefix ] || exit 1
+      done
+      allow=false
+    done
+    printf 'handoffs verified\n'
+    curl_gw http://robot.local:8080/api/v1/chat/completions -X POST
+    curl_fs_with_timeout 1 -X PROPFIND HTTP://192.168.10.11:8000/folder
+    curl_gw https://example.test/v1/models
+    DOCTOR=true
+    curl_gw https://example.test/v1/models
+}
+
+test_checked_route() {
+  local out
+  out=$(checked_route_out)
+  expect_has "check handoff: only the verified or approved loopback is used for exposure and 403 comparison" "$out" "handoffs verified"
+  expect_has "plain HTTP gateway goes direct with POST options after URL" "$out" "direct POST"
+  expect_has "plain HTTP file probe goes direct" "$out" "direct HTTP://192.168.10.11:8000/folder"
+  expect_has "HTTPS setup retains system proxy policy" "$out" "system https://example.test/v1/models"
+  expect_has "diagnostics still bypass proxies" "$out" "direct https://example.test/v1/models"
+}
+
+shared_ports_out() {
+    lift "$EX" ts_targets ts_port_for_backend pick_public_port undo_exposure_entry \
+      exposure_record_is_live prior_is_public
+    lift "$SQ" show_qr_assert_mapping url_host_lc url_https_port
+    lift "$ROOT/src/95-manage.inc.sh" manage_forget_grade_route manage_safe_url
+    lift "$UT" url_has_userinfo
+    warn() { printf '%s\n' "$*"; }
+    bad() { :; }
+    ok() { :; }
+    note() { :; }
+    say() { :; }
+    mutate_guard() { return 0; }
+    confirm() { status="$changed"; return 0; }
+    tailscale() {
+      case "$*" in
+        'serve status --json') printf '%s\n' "$status" ;;
+        *) printf 'MUTATION %s\n' "$*" ;;
+      esac
+    }
+    DRY_RUN=false REUSE_ONLY=false FS_LOCAL_PORT=8080
+    REC_PORT=443 REC_AVERB=funnel REC_APROXY=http://127.0.0.1:8080
+    root='"/":{"Proxy":"http://127.0.0.1:8080"}'
+    other='"/admin":{"Proxy":"http://127.0.0.1:9000"}'
+    path='"/app":{"Proxy":"http://127.0.0.1:8080"}'
+    for handlers in "$root,$other" "$other,$root" "$path"; do
+      status='{"Web":{"box.test:443":{"Handlers":{'"$handlers"'}}},"AllowFunnel":{"box.test:443":true}}'
+      changed="$status"
+      RESERVED_PORTS=" "
+      ts_targets
+      pick_public_port tailscale 8080 gateway
+      [ "$PICKED_PORT" = 8443 ] && [ -z "$(ts_port_for_backend 8080)" ] || exit 1
+      exposure_record_is_live && exit 1
+      show_qr_assert_mapping box.test 443 8080 funnel gateway && exit 1
+      tailscale_expose 443 8080 false gateway && exit 1
+      ts_unmap 443 funnel && exit 1
+      sweep_stale_public_funnels 8080 8443 box.test
+      undo_exposure_entry $'443\tfunnel\tEMPTY' 8080
+    done
+    FGT_REPORT=(); FGT_CLOSE=()
+    manage_forget_grade_route custom-box https://box.test:8443 8080 funnel gateway gateway ""
+    [ "${#FGT_CLOSE[@]}" = 0 ] || exit 1
+    printf '%s\n' "${FGT_REPORT[@]}"
+    # A leftover public flag reserves the port even after the Web entry
+    # disappeared. A different host on that port cannot claim it either.
+    for status in '{"AllowFunnel":{"box.test:443":true,"box.test:8443":false}}' \
+        '{"Web":{"other.test:443":{"Handlers":{'"$root"'}}},"AllowFunnel":{"box.test:443":true}}'; do
+      RESERVED_PORTS=" "
+      ts_targets
+      pick_public_port tailscale 8080 gateway
+      [ "$PICKED_PORT" = 8443 ] && [ "$(ts_target_for_port 443)" = shared ] || exit 1
+      tailscale_expose 443 8080 false gateway && exit 1
+    done
+    printf 'reserved unmatched public ports\n'
+    status='{"Web":{"box.test:443":{"Handlers":{'"$root"'}},"also.test:443":{"Handlers":{'"$root"'}}}}'
+    ts_targets
+    [ "$(ts_target_for_port 443)" = shared ] || exit 1
+    status='{"Web":{"box.test:443":{"Handlers":{'"$root"'}}},"AllowFunnel":{"box.test:443":true}}'
+    ts_targets
+    exposure_record_is_live && show_qr_assert_mapping box.test 443 8080 funnel gateway || exit 1
+    [ "$(ts_port_for_backend 8080)" = $'443\tfunnel' ] || exit 1
+    # The port was exclusive until the user confirmed the switch to private.
+    tailscale_expose 443 8080 false gateway && exit 1
+    printf 'port checks done\n'
+}
+
+test_shared_ports() {
+  local out
+  out=$(shared_ports_out)
+  expect_has "Tailscale distinguishes dedicated, nested, shared and multi-host routes" "$out" "port checks done"
+  expect_has "Tailscale warns about a shared public route to the backend" "$out" "PUBLIC on shared port 443"
+  expect_has "Forget reports a public route even when the saved port is gone" "$out" "127.0.0.1:8080 is also PUBLIC on shared port 443"
+  expect_has "A public permission without a Web route reserves the port" "$out" "reserved unmatched public ports"
+  expect_lacks "Tailscale never changes a shared port, including during rollback" "$out" "MUTATION"
+}
+
+demotion_out() {
+  lift "$EX" ts_targets undo_exposure_entry prior_is_public
+  local status root='"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}'
+  local off_result="$1"
+  local private_status='{"Web":{"box.test:443":{'"$root"'}}}'
+  status='{"Web":{"box.test:443":{'"$root"'}},"AllowFunnel":{"box.test:443":true}}'
+  DRY_RUN=false REUSE_ONLY=false APPLIED=() FS_APPLIED=()
+  warn() { :; }
+  bad() { :; }
+  ok() { :; }
+  say() { :; }
+  confirm() { return 0; }
+  mutate_guard() { return 0; }
+  tailscale() {
+    case "$*" in
+      'serve status --json') printf '%s\n' "$status" ;;
+      'funnel --https=443 off') status="$off_result"; printf 'off\n' ;;
+      'serve --bg --https=443 http://127.0.0.1:8080') status="$private_status"; printf 'private\n' ;;
+      *) printf 'unexpected\n'; return 1 ;;
+    esac
+  }
+  ts_targets
+  if [ "${2:-}" = rollback ]; then
+    undo_exposure_entry $'443\tfunnel\tserve\thttp://127.0.0.1:8080' 8080
+  else
+    tailscale_expose 443 8080 false gateway
+  fi
+  printf 'rc=%s\n' "$?"
+}
+
+test_demotion() {
+  expect_eq "demotion: verify public access was cleared before recreating Serve" \
+    "$(demotion_out '{}')" $'off\nprivate\nrc=0'
+  expect_eq "demotion: a leftover public permission forbids remapping" \
+    "$(demotion_out '{"AllowFunnel":{"box.test:443":true}}')" $'off\nrc=1'
+  expect_eq "rollback: restore the private route after confirmed shutdown" \
+    "$(demotion_out '{}' rollback)" $'off\nprivate\nrc=0'
+  expect_eq "rollback: a leftover public permission forbids restoring Serve" \
+    "$(demotion_out '{"AllowFunnel":{"box.test:443":true}}' rollback)" $'off\nrc=0'
 }
 
 test_sweep_retry() {
@@ -1567,6 +1760,9 @@ test_ts_priv_retry
 test_expose_retry
 test_unmap_retry
 test_sweep_retry
+test_checked_route
+test_shared_ports
+test_demotion
 test_setup_lock_first_run
 test_setup_lock_refuses_live_holder
 test_setup_lock_reclaims_debris

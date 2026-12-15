@@ -1,5 +1,11 @@
 # ----------------------------------------------------------------------- main --
 
+explain_checked_localhost() {
+  note "localhost can select IPv4 or IPv6. The tunnels here always forward to 127.0.0.1."
+  note "Only answer yes if the same gateway accepts requests there on the checked port."
+  note "No keeps the checked address for use on this computer."
+}
+
 prepare_setup_from_check() {
   local checked_kind="$1" checked_url="$GW_URL" checked_path="" parsed=""
   SETUP_FROM_CHECK=true
@@ -47,26 +53,33 @@ prepare_setup_from_check() {
     fi
   fi
 
+  # A LAN server may be a different machine. The tunnel commands and the
+  # authenticated 403 comparison both target 127.0.0.1 specifically. Even
+  # another loopback address can have a different listener on the same port.
+  GW_LOCAL_PORT=""
+  local use_tunnel=false
   case "$checked_url" in
-    http://*)
-      # A local check can continue into exposure without asking for the same
-      # port/token again. Keep a legitimate base-path prefix so the eventual
-      # HTTPS address still reaches the exact endpoint that passed.
-      parsed=$(CHECKED_URL="$checked_url" python3 -c '
+    http://127.0.0.1|http://127.0.0.1:*|http://127.0.0.1/*) use_tunnel=true ;;
+    http://[Ll]*)
+      if doctor_target_is_loopback; then
+        explain_checked_localhost
+        confirm "  Use 127.0.0.1 on this port with the same authentication?" explain_checked_localhost && use_tunnel=true
+      fi ;;
+  esac
+  if $use_tunnel; then
+    parsed=$(CHECKED_URL="$checked_url" python3 -c '
 import os
 from urllib.parse import urlsplit
 u = urlsplit(os.environ["CHECKED_URL"])
 print("%s\t%s" % (u.port or 80, u.path.rstrip("/")))' 2>/dev/null) \
-        || die "Could not reuse the checked local URL."
-      GW_LOCAL_PORT="${parsed%%$'\t'*}"
-      checked_path="${parsed#*$'\t'}"
-      GW_URL=""
-      ;;
-    *)
-      GW_LOCAL_PORT=""
-      GW_URL="$checked_url"
-      ;;
-  esac
+      || die "Could not reuse the checked local URL."
+    GW_LOCAL_PORT="${parsed%%$'\t'*}"
+    checked_path="${parsed#*$'\t'}"
+    GW_URL=""
+  elif [[ "$checked_url" == http://* ]] && doctor_target_is_loopback; then
+    warn "This address only reaches the gateway from this computer. For phone setup, check"
+    warn "the gateway's LAN address, or check http://127.0.0.1 on its port to set up a tunnel."
+  fi
 
   CHECKED_PATH_PREFIX="$checked_path"
   # The address as the operator TYPED it, kept for the copy-pasteable re-check line

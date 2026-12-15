@@ -2,6 +2,33 @@
 
 Notable changes to `conduck-connect`. Format loosely follows [Keep a Changelog](https://keepachangelog.com/); versions track the script's own `VERSION`.
 
+## [0.17.1] — safer pairing and file checks
+
+### Security
+
+- Continuing into setup keeps the server you checked on your LAN. Setup
+  asks before switching from `localhost` to an IPv4 loopback tunnel.
+  Plain HTTP verification connects directly, even when a proxy is configured.
+- The wizard leaves shared Tailscale ports and ambiguous routes alone.
+  It checks the mapping again before making changes and warns about public
+  routes that still need your attention.
+- New Hermes workspaces are private to the account that creates them.
+  Existing folders keep their permissions. If you set up Hermes with an
+  earlier release on a shared machine, review who can read the folder.
+- File checks preserve existing folders and files when a collision is
+  detected. Saved profile matching now respects case in gateway paths.
+
+### Fixed
+
+- Hermes toolset edits preserve the last line of a configuration without a
+  final newline. Setup validates the edit and stops if the file changed
+  while you were reviewing it.
+- The file checker accepts a WebDAV multistatus response that proves the
+  requested collection is missing. It supports flat uploads when the agent
+  can still create and deliver files in nested reply folders.
+- Failed uploads, HTTP errors and altered download bytes now fail the
+  affected checks. Adapter error responses must contain valid JSON.
+
 ## [0.17.0] — a code any gateway can mint, and a validator that grades it offline
 
 ### Added

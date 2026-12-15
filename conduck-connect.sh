@@ -162,7 +162,7 @@
 
 set -u -o pipefail
 
-VERSION="0.17.0"
+VERSION="0.17.1"
 PAYLOAD_VERSION=1
 # ---------------------------------------------------------------- utilities --
 
@@ -4929,11 +4929,8 @@ TS_STATE_KNOWN=true
 declare -a TS_PORTS=()        # "port<TAB>verb<TAB>proxy" lines from ts_targets
 declare -a TS_HOSTS=()        # unique lowercased tailnet hostnames serving on THIS machine (from ts_targets)
 declare -a TS_MAPS=()         # "host<TAB>port<TAB>verb<TAB>proxy" per mapping (host lowercased) — show-qr's host-qualified assert
-declare -a TS_HANDLERS=()     # "host<TAB>port<TAB>handler-count" per mapping. A close names a PORT and
-                              # nothing finer, so a port carrying more than one path handler cannot be
-                              # closed on one handler's behalf: `funnel --https=443 off` takes /admin
-                              # with it. TS_MAPS keeps only the LAST handler's proxy, so the count is
-                              # the only place that difference survives.
+declare -a TS_HANDLERS=()     # "host<TAB>port<TAB>handler-count" for the --forget explanation
+declare -a TS_SHARED_FUNNELS=() # "port<TAB>proxy" public paths to report without closing the port
 declare -a APPLIED=()         # "port<TAB>applied-verb<TAB>prior-state" snapshots for cleanup (gateway)
 declare -a FS_APPLIED=()      # same, but for the OPTIONAL file lane — rolled back on its own when the
                               # lane is dropped post-mutation, so a public Funnel is never orphaned
@@ -4986,6 +4983,10 @@ print_undo_hints() { # print_undo_hints <"port\tapplied-verb\tprior">…
     [ -n "$entry" ] || continue
     port="${entry%%$'\t'*}"; rest="${entry#*$'\t'}"
     averb="${rest%%$'\t'*}"; prior="${rest#*$'\t'}"
+    if [ "$(ts_target_for_port "$port")" = shared ]; then
+      warn "Port $port has other paths, names or Funnel settings. Review 'tailscale serve status' before removing any route."
+      continue
+    fi
     if [ "$averb" = "funnel" ]; then
       printf '    %stailscale funnel --https=%s off%s   # remove PUBLIC exposure\n' "$BOLD" "$port" "$RESET"
     fi
@@ -5011,10 +5012,25 @@ print_undo_hints() { # print_undo_hints <"port\tapplied-verb\tprior">…
 # Undo ONE record, by the rule above. Best-effort per command (`|| true`): the
 # CALLER proves the outcome from a status re-read, because a refused command and a
 # refused-but-already-correct state are indistinguishable from an exit code.
-undo_exposure_entry() { # undo_exposure_entry <"port\tapplied-verb\tprior">
-  local entry="$1" port rest averb prior pverb pproxy
+undo_exposure_entry() { # undo_exposure_entry <"port\tapplied-verb\tprior"> <backend-port>
+  local entry="$1" backend="$2" port rest averb prior pverb pproxy live
   port="${entry%%$'\t'*}"; rest="${entry#*$'\t'}"
   averb="${rest%%$'\t'*}"; prior="${rest#*$'\t'}"
+  # A failed verification may itself mean another path appeared on the
+  # port. Never undo somebody else's mapping as part of our rollback.
+  ts_targets
+  live=$(ts_target_for_port "$port")
+  if ! $TS_STATE_KNOWN || { [ -n "$live" ] && [ "$live" != "$averb"$'\t'"http://127.0.0.1:$backend" ]; }; then
+    warn "Could not confirm ownership of port $port. Leaving it unchanged."
+    return 0
+  fi
+  if [ -z "$live" ]; then
+    # ts_unmap can leave a private file route to restore on an empty port.
+    if [ "$prior" = "serve"$'\t'"http://127.0.0.1:$backend" ]; then
+      tailscale serve --bg --https="$port" "http://127.0.0.1:$backend" 2>/dev/null || true
+    fi
+    return 0
+  fi
   if [ "$averb" = "funnel" ]; then tailscale funnel --https="$port" off 2>/dev/null || true; fi
   if [ "$prior" = "EMPTY" ] || prior_is_public "$prior"; then
     # Both cases end with the port CLEARED: nothing was there before, or what was
@@ -5024,6 +5040,16 @@ undo_exposure_entry() { # undo_exposure_entry <"port\tapplied-verb\tprior">
     tailscale serve --https="$port" off 2>/dev/null || true
   else
     pverb="${prior%%$'\t'*}"; pproxy="${prior#*$'\t'}"
+    # A partial "funnel off" can leave public permission without a Web
+    # handler. Only restore Serve on a confirmed empty, private port.
+    ts_targets
+    live=$(ts_target_for_port "$port")
+    if ! $TS_STATE_KNOWN || [ -n "$live" ]; then
+      if ! $TS_STATE_KNOWN || [ "$live" != "$prior" ]; then
+        warn "Could not verify that port $port is free and private. Check 'tailscale funnel status' before restoring Serve."
+      fi
+      return 0
+    fi
     tailscale "$pverb" --bg --https="$port" "$pproxy" 2>/dev/null || true
   fi
 }
@@ -5053,10 +5079,12 @@ except Exception: pass'
 # plus one "HOST<TAB>hostname" line per unique serving host (→ TS_HOSTS) and one
 # "MAP<TAB>host<TAB>port<TAB>verb<TAB>proxy" line per mapping (→ TS_MAPS, for show-qr's
 # host-qualified assert — a matching port on a DIFFERENT hostname must not count).
-# TS_PORTS' line format is UNCHANGED — several consumers split it on tabs.
+# A Tailscale change addresses a whole PORT. Only a sole / handler on one
+# hostname can be ours. Mark everything else occupied ("shared") without
+# advertising any of its handlers as a match, regardless of iteration order.
 # FAIL CLOSED: on any parse/exec error TS_STATE_KNOWN=false (caller refuses to mutate).
 ts_targets() {
-  TS_PORTS=(); TS_HOSTS=(); TS_MAPS=(); TS_HANDLERS=(); TS_STATE_KNOWN=true
+  TS_PORTS=(); TS_HOSTS=(); TS_MAPS=(); TS_HANDLERS=(); TS_SHARED_FUNNELS=(); TS_STATE_KNOWN=true
   local raw; raw=$(tailscale serve status --json 2>/dev/null) || { TS_STATE_KNOWN=false; return 0; }
   [ -n "$raw" ] || return 0   # genuinely no targets is fine (empty, but known)
   local parsed
@@ -5066,31 +5094,57 @@ try:
     d=json.load(sys.stdin)
 except Exception:
     sys.exit(3)
-web=d.get("Web") or {}
-af=d.get("AllowFunnel") or {}
+web=d.get("Web",{})
+af=d.get("AllowFunnel",{})
+if web is None: web={}
+if af is None: af={}
+if not isinstance(web,dict) or not isinstance(af,dict):
+    sys.exit(3)
+# Removing a Web handler need not clear its public permission. Treat an
+# unmatched live flag as another occupied name with no reusable handler.
+for hostport, enabled in af.items():
+    if not isinstance(enabled,bool):
+        sys.exit(3)
+    if enabled:
+        web.setdefault(hostport,{})
 print("OK")
 # Emit each unique serving HOST (hostport minus the trailing :port, lowercased) BEFORE
 # the port lines so the caller can prove the profile URL names THIS machine.
 seen=set()
+counts={}
 for hostport in web.keys():
-    host=hostport.rsplit(":",1)[0].lower()
+    host, _, port=hostport.lower().rpartition(":")
+    if not host or any(c.isspace() for c in host) or not port.isdecimal() or str(int(port)) != port:
+        sys.exit(3)
+    counts[port]=counts.get(port,0)+1
     if host and host not in seen:
         seen.add(host)
         print(f"HOST\t{host}")
 for hostport,conf in web.items():
     host=hostport.rsplit(":",1)[0].lower()
     port=hostport.rsplit(":",1)[-1]
-    proxy=""
     handlers=(conf or {}).get("Handlers") or {}
-    for _,h in handlers.items():
-        proxy=(h or {}).get("Proxy","") or proxy
+    if not isinstance(handlers,dict):
+        sys.exit(3)
+    shared=counts[port]!=1 or len(handlers)!=1 or "/" not in handlers
+    proxy=(handlers.get("/") or {}).get("Proxy") or ""
+    if not isinstance(proxy,str) or any(c.isspace() for c in proxy):
+        sys.exit(3)
     verb="funnel" if af.get(hostport) else "serve"
+    if shared:
+        proxy="<shared>"
+        if verb=="funnel":
+            for h in handlers.values():
+                target=(h or {}).get("Proxy") or ""
+                prefix="http://127.0.0.1:"
+                if target.startswith(prefix) and target[len(prefix):].isdecimal():
+                    print(f"PUBLIC_PATH\t{port}\t{target}")
     print(f"MAP\t{host}\t{port}\t{verb}\t{proxy}")
     # Bound to a local first: a backslash inside an f-string expression is a
     # SyntaxError before Python 3.12, and this script supports older ones.
     hcount=len(handlers)
     print(f"HANDLERS\t{host}\t{port}\t{hcount}")
-    print(f"{port}\t{verb}\t{proxy}")
+    print(f"{port}\tshared" if shared else f"{port}\t{verb}\t{proxy}")
 ') || { TS_STATE_KNOWN=false; return 0; }
   # First line must be the OK sentinel, else treat as unknown.
   [ "${parsed%%$'\n'*}" = "OK" ] || { TS_STATE_KNOWN=false; return 0; }
@@ -5099,6 +5153,7 @@ for hostport,conf in web.items():
     if $first; then first=false; continue; fi   # skip OK
     [ -n "$line" ] || continue
     case "$line" in
+      PUBLIC_PATH$'\t'*) TS_SHARED_FUNNELS+=("${line#PUBLIC_PATH$'\t'}") ;;
       HANDLERS$'\t'*) TS_HANDLERS+=("${line#HANDLERS$'\t'}") ;;   # handler count → TS_HANDLERS (additive)
       HOST$'\t'*) TS_HOSTS+=("${line#HOST$'\t'}") ;;   # host line → TS_HOSTS (additive; port consumers unaffected)
       MAP$'\t'*)  TS_MAPS+=("${line#MAP$'\t'}") ;;     # mapping tuple → TS_MAPS (additive, show-qr only)
@@ -5107,11 +5162,21 @@ for hostport,conf in web.items():
   done <<< "$parsed"
 }
 
-ts_target_for_port() { # echoes "verb<TAB>proxy" for <port>, empty if free
+ts_target_for_port() { # "verb<TAB>proxy", "shared" for an ambiguous port, empty if free
   local p="$1" line
   for line in "${TS_PORTS[@]-}"; do
     [ "${line%%$'\t'*}" = "$p" ] && { printf '%s' "${line#*$'\t'}"; return 0; }
   done
+}
+
+# The operator may have paused at a prompt while another tool added a path
+# or replaced the mapping. A fresh read must still match the approved port.
+ts_port_unchanged() { # ts_port_unchanged <port> <expected-target>
+  ts_targets
+  if ! $TS_STATE_KNOWN || [ "$2" = shared ] || [ "$(ts_target_for_port "$1")" != "$2" ]; then
+    warn "Cannot confirm the original mapping on port $1. Leaving it unchanged. Check 'tailscale serve status'."
+    return 1
+  fi
 }
 
 # How many path handlers one host:port carries, "" when this mapping is unknown to
@@ -5330,6 +5395,7 @@ prune_exposure_records() { # prune_exposure_records [all]
     [ -f "$f" ] || continue
     read_exposure_record "$f" || continue
     exposure_record_is_live && continue
+    [ "$(ts_target_for_port "$REC_PORT")" = shared ] && continue
     rm -f "$f" 2>/dev/null || true
   done
 }
@@ -5372,9 +5438,14 @@ tailscale_expose() { # tailscale_expose <https-port> <local-port> <funnel:true/f
 
   # Already exactly what we want? No-op.
   local t verb_now proxy_now; t=$(ts_target_for_port "$httpsport")
+  if ! $TS_STATE_KNOWN || { [ -n "$t" ] && [ "${t#*$'\t'}" != "http://127.0.0.1:$localport" ]; }; then
+    warn "Cannot confirm this backend alone owns port $httpsport. Leaving it unchanged."
+    return 1
+  fi
   if [ -n "$t" ]; then
     verb_now="${t%%$'\t'*}"; proxy_now="${t#*$'\t'}"
     if [ "$proxy_now" = "http://127.0.0.1:$localport" ] && [ "$verb_now" = "$verb" ]; then
+      ts_port_unchanged "$httpsport" "$t" || return 1
       ok "Already exposed: https port $httpsport → 127.0.0.1:$localport ($verb). Reusing."
       # Reuse changes nothing, so there is nothing new to record — but an earlier
       # interrupted run may be the reason this mapping exists, and this run now
@@ -5398,21 +5469,37 @@ tailscale_expose() { # tailscale_expose <https-port> <local-port> <funnel:true/f
   fi
   mutate_guard "expose port $httpsport via tailscale $verb" || return 1
   if confirm "  Run '$cmd' now?" "exposure.tailscale.apply"; then
+    ts_port_unchanged "$httpsport" "$t" || return 1
     # Snapshot only once the user has AGREED — a declined confirm must leave no
     # rollback record for a port we never touched. Memory AND disk, both BEFORE
     # the first mutating command below (the demote already changes the port), so
     # the record exists even if this process never reaches another line.
     snapshot_port "$httpsport" "$verb" "$role"
     persist_exposure_record "$httpsport" "$verb" "http://127.0.0.1:$localport" "$role"
-    if $demote; then tailscale funnel --https="$httpsport" off 2>/dev/null || true; fi
+    if $demote; then
+      # Never offer the two commands as an unconditional sequence: a
+      # refused or partial "off" could leave the new Serve route public.
+      tailscale funnel --https="$httpsport" off 2>/dev/null || true
+      ts_targets
+      local remaining; remaining=$(ts_target_for_port "$httpsport")
+      if $TS_STATE_KNOWN && [ "$remaining" = "$t" ]; then
+        ts_priv_retry "Turning off the public Funnel may require operator or root rights." "$demote_cmd" || return 1
+        ts_targets
+        remaining=$(ts_target_for_port "$httpsport")
+      fi
+      if $TS_STATE_KNOWN && [ "$remaining" = "serve"$'\t'"http://127.0.0.1:$localport" ]; then
+        ok "Confirmed: port $httpsport now serves 127.0.0.1:$localport privately."
+        return 0
+      fi
+      if ! $TS_STATE_KNOWN || [ -n "$remaining" ]; then
+        warn "Could not confirm public access is off on port $httpsport. Check 'tailscale funnel status' before continuing."
+        return 1
+      fi
+    fi
     $cmd || {
       warn "Tailscale refused that — often missing operator or root rights, or Funnel/HTTPS not yet enabled for your tailnet (if so, Tailscale prints instructions above)."
       local retry_rc=0
-      if $demote; then
-        ts_priv_retry "Tailscale serve/funnel often needs operator or root rights." "$demote_cmd" "$cmd" || retry_rc=$?
-      else
-        ts_priv_retry "Tailscale serve/funnel often needs operator or root rights." "$cmd" || retry_rc=$?
-      fi
+      ts_priv_retry "Tailscale serve/funnel often needs operator or root rights." "$cmd" || retry_rc=$?
       # 1 = the user declined the retry, so stop. 2 = a root shell had no retry to
       # decline; fall through to the confirm below, which is the only thing that
       # can tell a refused command from a refused-but-already-correct state.
@@ -5451,9 +5538,10 @@ cleanup_exposures() {
   if ! $REUSE_ONLY && confirm "  Run these cleanup commands now?" "exposure.rollback.failed_run"; then
     # Reverse order: the LAST mapping applied is undone first, so when two records
     # touch one port the earliest-recorded prior state is the one that survives.
-    local i
+    local i backend
     for (( i=${#all[@]}-1; i>=0; i-- )); do
-      undo_exposure_entry "${all[$i]}"
+      if [ "$i" -lt "${#APPLIED[@]}" ]; then backend="$GW_LOCAL_PORT"; else backend="$FS_LOCAL_PORT"; fi
+      undo_exposure_entry "${all[$i]}" "$backend"
     done
     ok "Cleanup attempted — verify with 'tailscale serve status' and 'tailscale funnel status'."
   fi
@@ -5479,6 +5567,7 @@ ts_unmap() { # ts_unmap <port> <verb>
     return 0
   fi
   mutate_guard "remove the old $verb mapping on port $port" || return 1
+  ts_port_unchanged "$port" "$verb"$'\t'"http://127.0.0.1:$FS_LOCAL_PORT" || return 1
   # In-memory only, deliberately: this REMOVES an exposure, so there is nothing
   # live for a later run to find and close. The disk record exists to catch an
   # exposure we OPENED and never reported; a record here would only offer to
@@ -5510,7 +5599,7 @@ rollback_fs_exposures() {
   if $DRY_RUN; then FS_APPLIED=(); return 0; fi
   local entry port rest prior
   for entry in "${FS_APPLIED[@]}"; do
-    undo_exposure_entry "$entry"
+    undo_exposure_entry "$entry" "$FS_LOCAL_PORT"
   done
   # FAIL CLOSED: claim success only when a status re-parse PROVES each port reached
   # the state undo_target_for_entry names. Otherwise keep the record (the EXIT
@@ -5610,6 +5699,11 @@ sweep_stale_public_funnels() { # sweep_stale_public_funnels <local-port> <keep-p
   local localport="$1" keep="$2" host="$3"
   $TS_STATE_KNOWN || return 0     # unknown state: pick_public_port already died; nothing to assert
   local rline rport rrest rverb rproxy off_cmd
+  for rline in ${TS_SHARED_FUNNELS[@]+"${TS_SHARED_FUNNELS[@]}"}; do
+    [ "${rline#*$'\t'}" = "http://127.0.0.1:$localport" ] || continue
+    warn "This backend is also PUBLIC on shared port ${rline%%$'\t'*}. Leaving it live to protect other routes."
+    warn "Review the paths in 'tailscale funnel status' to remove that public route."
+  done
   for rline in ${TS_PORTS[@]+"${TS_PORTS[@]}"}; do
     rport="${rline%%$'\t'*}"; rrest="${rline#*$'\t'}"
     rverb="${rrest%%$'\t'*}"; rproxy="${rrest#*$'\t'}"
@@ -5632,6 +5726,7 @@ sweep_stale_public_funnels() { # sweep_stale_public_funnels <local-port> <keep-p
       continue
     fi
     # Reserve it so the file lane can't allocate the port we're clearing.
+    ts_port_unchanged "$rport" "$rrest" || continue
     RESERVED_PORTS="$RESERVED_PORTS$rport "
     if ! { tailscale funnel --https="$rport" off \
            && tailscale serve --https="$rport" off; }; then
@@ -5703,6 +5798,11 @@ reconcile_orphaned_exposures() {
       fi
       continue
     fi
+    if [ "$(ts_target_for_port "$REC_PORT")" = shared ]; then
+      warn "Port $REC_PORT from an earlier run is now shared. Keeping the record and leaving all routes in place."
+      warn "Check 'tailscale funnel status' for any public exposure."
+      continue
+    fi
     if ! exposure_record_is_live; then rm -f "$f" 2>/dev/null || true; continue; fi
     live+=("$REC_PORT"$'\t'"$REC_AVERB"$'\t'"$REC_PRIOR")
     files+=("$f")
@@ -5756,7 +5856,7 @@ reconcile_orphaned_exposures() {
     return 0
   fi
   for (( i=${#live[@]}-1; i>=0; i-- )); do
-    undo_exposure_entry "${live[$i]}"
+    undo_exposure_entry "${live[$i]}" "${backends[$i]}"
   done
   # FAIL CLOSED, per record: prove the outcome from a status re-read, retire only
   # what is proven, and name what is left rather than claiming a clean sweep.
@@ -9170,6 +9270,9 @@ setup_file_lane() {
     tailscale|funnel)
       local gw_funnel=false; [ "$TRANSPORT" = "funnel" ] && gw_funnel=true
       local host; host=$(tailscale_dns_name)
+      # File setup can include several prompts after the gateway exposure.
+      # Do not reuse a route that gained a second handler in the meantime.
+      ts_targets
       local existing; existing=$(ts_port_for_backend "$FS_LOCAL_PORT")
       if [ -n "$existing" ]; then
         # Already exposed — reuse THIS mapping; apply the scope-match policy.
@@ -9180,10 +9283,6 @@ setup_file_lane() {
           ok "File lane ready at $FS_URL (reusing its existing $everb exposure)."
         else
           resolve_fs_scope_mismatch "$ehttps" "$everb" "$host"
-        fi
-        # The lane's own backend can carry stale public Funnels on OTHER ports too.
-        if [ "$SCOPE" = "private" ] && [ -n "$FS_CRED" ] && [ -n "$FS_URL" ]; then
-          sweep_stale_public_funnels "$FS_LOCAL_PORT" "${FS_URL##*:}" "$host"
         fi
       elif $REUSE_ONLY; then
         note "(reuse-only: the file lane has no HTTPS exposure yet and I won't create one — leaving it out)"
@@ -9204,6 +9303,11 @@ setup_file_lane() {
         warn "No free HTTPS port for the file lane on this transport — skipping the file lane."
         FS_CRED=""   # no permitted port free; file lane skipped
         fs_lane_residue_note
+      fi
+      # A new private route can coexist with a shared public port that was
+      # ineligible for reuse. Disclose it even on this first setup.
+      if [ "$SCOPE" = "private" ] && [ -n "$FS_CRED" ] && [ -n "$FS_URL" ]; then
+        sweep_stale_public_funnels "$FS_LOCAL_PORT" "${FS_URL##*:}" "$host"
       fi
       ;;
     cloudflare)
@@ -9316,6 +9420,7 @@ HERMES_RECALL_DECLINED=false
 # transfer, on a run that may have declined the file lane outright.
 HERMES_RECALL_MANUAL_OFFERED=false
 HERMES_ANALYSIS_STATUS=""
+HERMES_ANALYSIS_PREVIEW=""
 HERMES_ANALYSIS_REASONS=()
 HERMES_ANALYSIS_CHANGES=()
 # One entry per HERMES_ANALYSIS_CHANGES entry, in the same order: `cwd` or
@@ -9379,26 +9484,35 @@ hermes_residual_state_note() {
   fi
 }
 
-# hermes_config_analysis <config> <workspace> [analyze|recall|apply|apply-recall] [approved-scope-json]
+# hermes_config_analysis <config> <workspace> [analyze|recall|apply|apply-recall] [approved-scope-json] [preview-digest]
 # `recall` classifies only the API-server recall scope (no workspace needed).
 # `apply-recall` removes ONLY the approved recall entries — it never touches
 # terminal.cwd or the file toolset. The 4th argument is the exact api_server
-# list the operator was shown when approving; a mismatch refuses the write, so
-# an edit made between the preview and the yes can never be silently overwritten.
+# list the operator was shown when approving. File readiness also binds the
+# full configuration and proposed changes to its final confirmation prompt.
 hermes_config_analysis() {
-  python3 - "$1" "$2" "${3:-analyze}" ${4+"$4"} <<'PY'
-import json, os, re, stat, sys, tempfile
+  python3 - "$1" "$2" "${3:-analyze}" ${4+"$4"} ${5+"$5"} <<'PY'
+import hashlib, json, os, re, stat, sys, tempfile
 
 path, workspace, action = sys.argv[1:4]
-scope_expect = sys.argv[4] if len(sys.argv) > 4 else None
+scope_expect = (sys.argv[4] or None) if len(sys.argv) > 4 else None
+preview_expect = sys.argv[5] if len(sys.argv) > 5 else None
 recall_only = action in ("recall", "apply-recall")
 workspace = os.path.realpath(os.path.expanduser(workspace))
 if os.path.lexists(path) and os.path.islink(path):
     print("status\tmanual")
     print("reason\tconfig.yaml is a symlink; refusing to edit through it")
     sys.exit(0)
+def read_source():
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
 try:
-    raw = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+    source = read_source()
+    raw = (source or b"").decode("utf-8")
 except Exception as exc:
     print("status\tmanual")
     print("reason\tcould not read config.yaml: %s" % type(exc).__name__)
@@ -10149,7 +10263,15 @@ if not changes:
     else:
         print("reason\tfile toolset is not explicitly restricted and terminal.cwd matches the shared folder")
     sys.exit(0)
+# A missing file and an empty file are distinct. Include the changes too:
+# resolving a workspace can give a different result with identical YAML.
+preview = hashlib.sha256(b"missing" if source is None else b"file:" + source)
+preview.update(b"\0" + json.dumps(changes).encode("utf-8"))
+if preview_expect is not None and preview_expect != preview.hexdigest():
+    print("status\tstale")
+    sys.exit(0)
 if action not in ("apply", "apply-recall"):
+    print("preview\t" + preview.hexdigest())
     print("status\tfix")
     # The kind rides beside the text, one per change and in the same order, so
     # the shell can say what each change REACHES without matching its own prose.
@@ -10161,6 +10283,13 @@ if action not in ("apply", "apply-recall"):
         print("change_kind\t" + kind)
         print("change\t" + change)
     sys.exit(0)
+
+def insert_yaml_line(src, index, line):
+    # splitlines(True) preserves a missing final newline. Inserting a list
+    # item or child key at EOF must not append it to the preceding scalar.
+    if index and not src[index - 1].endswith(("\n", "\r")):
+        src[index - 1] += "\n"
+    src.insert(index, line)
 
 def ensure_terminal(src):
     st, start, end = top_section("terminal", src)
@@ -10175,7 +10304,7 @@ def ensure_terminal(src):
     cst, i, value, indent, cend = child("terminal", "cwd", src)
     if cst == "MISSING":
         child_indent = indent if indent is not None else 2
-        src.insert(start + 1, " " * child_indent + "cwd: %s\n" % q)
+        insert_yaml_line(src, start + 1, " " * child_indent + "cwd: %s\n" % q)
     elif cst == "OK":
         src[i] = " " * indent + "cwd: %s\n" % q
     else:
@@ -10221,22 +10350,33 @@ def ensure_api_file(src):
         src[i] = prefix + json.dumps(vals + ["file"]) + "\n"
     else:
         item_indent = meta[4] if len(meta) > 4 and meta[4] is not None else indent + 2
-        src.insert(end, " " * item_indent + "- file\n")
+        insert_yaml_line(src, end, " " * item_indent + "- file\n")
     return src
 
 try:
     # Order matters: remove first, then add, then one atomic write. Each step
     # re-parses the buffer it is handed, so an insertion above the toolset key
     # cannot leave a later step editing a stale line number.
-    if not recall_only:
+    changed = {kind for kind, _ in changes}
+    if "cwd" in changed:
         lines = ensure_terminal(lines)
     if remove_targets:
         lines = remove_recall_entries(lines, remove_targets, pvals)
-    if not recall_only and any(kind == "toolset" for kind, _ in changes):
+    if not recall_only and "toolset" in changed:
         lines = ensure_api_file(lines)
     data = "".join(lines)
+    # Check the serialized result before replacing a working configuration.
+    # Parsing the list of fragments alone would miss joined YAML lines.
+    lines = data.splitlines(True)
+    if "cwd" in changed and scalar("terminal", "cwd") != ("OK", workspace):
+        raise ValueError("rendered terminal.cwd does not match the approved path")
+    if "toolset" in changed:
+        st, vals, _ = sequence("platform_toolsets", "api_server")
+        if st != "OK" or vals != want:
+            raise ValueError("rendered toolsets do not match the approved list")
     parent = os.path.dirname(path)
-    os.makedirs(parent, exist_ok=True)
+    os.umask(0o077)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
     mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else 0o600
     fd, tmp = tempfile.mkstemp(prefix=".conduck-config.", dir=parent)
     try:
@@ -10244,6 +10384,8 @@ try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(data)
             f.flush(); os.fsync(f.fileno())
+        if os.path.islink(path) or read_source() != source:
+            raise ValueError("config changed while preparing the edit")
         os.replace(tmp, path)
     except Exception:
         try: os.unlink(tmp)
@@ -10286,6 +10428,7 @@ hermes_analysis_read() { # hermes_analysis_read <config> <workspace> <action> [a
   local tab line
   tab=$(printf '\t')
   HERMES_ANALYSIS_STATUS=""; HERMES_ANALYSIS_REASONS=(); HERMES_ANALYSIS_CHANGES=()
+  HERMES_ANALYSIS_PREVIEW=""
   # Re-armed on every read for the same reason HERMES_RECALL_SNAPSHOT is: one run
   # reads more than one config, and a kind list left over from an earlier read
   # would describe the reach of somebody else's change.
@@ -10297,6 +10440,7 @@ hermes_analysis_read() { # hermes_analysis_read <config> <workspace> <action> [a
   while IFS= read -r line; do
     case "$line" in
       "status$tab"*)       HERMES_ANALYSIS_STATUS="${line#status$tab}" ;;
+      "preview$tab"*)      HERMES_ANALYSIS_PREVIEW="${line#preview$tab}" ;;
       "reason$tab"*)       HERMES_ANALYSIS_REASONS+=("${line#reason$tab}") ;;
       "change_kind$tab"*)  HERMES_ANALYSIS_CHANGE_KINDS+=("${line#change_kind$tab}") ;;
       "change$tab"*)       HERMES_ANALYSIS_CHANGES+=("${line#change$tab}") ;;
@@ -10774,8 +10918,13 @@ hermes_file_readiness_step() { # hermes_file_readiness_step <workspace>
     return 1
   fi
   mutate_guard "edit only terminal.cwd / platform_toolsets.api_server in $cfg" || return 1
-  status=$(hermes_config_analysis "$cfg" "$workspace" apply ${approved_scope:+"$approved_scope"} \
+  status=$(hermes_config_analysis "$cfg" "$workspace" apply "$approved_scope" "$HERMES_ANALYSIS_PREVIEW" \
     | awk -F '\t' '$1=="status"{print $2; exit}')
+  if [ "$status" = "stale" ]; then
+    warn "The Hermes edit no longer matches the preview. Nothing was written."
+    note "Run setup again to review the current changes."
+    return 1
+  fi
   if [ "$status" != "applied" ]; then
     warn "The Hermes config edit could not be applied safely — leaving the file lane out."
     return 1
@@ -10856,11 +11005,19 @@ if state == "missing":
 else:
     new = old[:old.index(BEGIN)] + block + old[old.index(END)+len(END):]
 try:
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    mode = os.stat(target).st_mode & 0o777 if os.path.exists(target) else 0o644
+    # Guidance can create the shared directory before the unit writer runs.
+    # Restrict intermediate directories too. Existing ones keep their modes.
+    previous_mask = os.umask(0o077)
+    try:
+        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    finally:
+        os.umask(previous_mask)
+    mode = os.stat(target).st_mode & 0o777 if os.path.exists(target) else None
     tmp = target + ".conduck-tmp-%d" % os.getpid()
-    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600 if mode is not None else 0o644)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
+        if mode is not None:
+            os.fchmod(f.fileno(), mode)
         f.write(new); f.flush(); os.fsync(f.fileno())
     os.replace(tmp, target)
 except Exception:
@@ -11093,8 +11250,7 @@ agent_probe_cleanup_file() { # agent_probe_cleanup_file <exact-key>
 # to once the lane has already demonstrated the verb.
 agent_probe_directory_absent() { # agent_probe_directory_absent <exact-dir-key>
   local code
-  code=$(curl_fs_with_timeout 1 -X PROPFIND -H 'Depth: 0' \
-    -o /dev/null -w '%{http_code}' "$FS_URL/$1/" 2>/dev/null || true)
+  code=$(webdav_collection_code "$FS_URL/$1/" 0 curl_fs_with_timeout 1)
   [ "$code" = "404" ]
 }
 
@@ -11246,8 +11402,8 @@ agent_probe_abandon_registry() { # no registered remote target was created
 #     it to `URL(string:)`, which refuses non-RFC-3986 references; refusing is
 #     the safe direction for a checker that must never accept more than the app.
 #
-# Verdict on stdout, one token: PRESENT | ABSENT | REFUSED:<reason>, where the
-# reasons are `FileTransferListingRefusal`'s own case names.
+# An absent ENTRY in a listing is different from a missing COLLECTION. Only
+# the latter mode may report MISS, under the app's smaller 16 KiB body cap.
 STRICT_LISTING_MIRROR=$(cat <<'PY'
 import os
 import sys
@@ -11255,7 +11411,8 @@ import unicodedata
 import xml.parsers.expat as expat
 from urllib.parse import unquote, urljoin, urlsplit
 
-MAX_BYTES = 262144   # FileServerClient.listingMaxBytes (256 KiB)
+probe_missing = os.environ.get("SLV_MODE") == "collection"
+MAX_BYTES = 16384 if probe_missing else 262144  # absenceWitnessMaxBytes / listingMaxBytes
 MAX_ENTRIES = 200    # FileServerClient.listingMaxEntries
 MAX_DEPTH = 32       # StrictListingParserDelegate.maxElementDepth
 
@@ -11381,7 +11538,7 @@ class StrictListing(object):
         self.stack = []
         self.href_count = 0
         self.href = ""
-        self.resource_status_is_2xx = True
+        self.resource_status = None
         self.usable_propstats = 0
         self.is_directory = False
         self.propstat_status_is_2xx = False
@@ -11394,14 +11551,12 @@ class StrictListing(object):
         return element.rsplit(":", 1)[-1].lower()
 
     @staticmethod
-    def status_is_2xx(line):
-        """Whether a <status> line (HTTP/1.1 200 OK) reports success. Anything
-        unparseable is NOT success — a status nobody can read is not permission
-        to emit the row it covers."""
+    def status_code(line):
+        """Zero marks an unreadable status, never success or a definite miss."""
         for field in line.split(" "):
             if len(field) == 3 and all("0" <= ch <= "9" for ch in field):
-                return 200 <= int(field) <= 299
-        return False
+                return int(field)
+        return 0
 
     def start(self, element, _attributes):
         local = self.local_name(element)
@@ -11415,7 +11570,7 @@ class StrictListing(object):
         if local == "response" and len(self.stack) == 2:
             self.href_count = 0
             self.href = ""
-            self.resource_status_is_2xx = True
+            self.resource_status = None
             self.usable_propstats = 0
             self.is_directory = False
         elif local == "propstat":
@@ -11446,9 +11601,11 @@ class StrictListing(object):
             self.href_count += 1
             self.href = text
         elif local == "status" and parent == "propstat":
-            self.propstat_status_is_2xx = self.status_is_2xx(text)
+            self.propstat_status_is_2xx = 200 <= self.status_code(text) <= 299
         elif local == "status" and parent == "response":
-            self.resource_status_is_2xx = self.status_is_2xx(text)
+            if probe_missing and self.resource_status is not None:
+                raise Refused("malformedBody")
+            self.resource_status = self.status_code(text)
         elif local == "propstat":
             # Properties count only when the server said they were found.
             if self.propstat_status_is_2xx:
@@ -11465,7 +11622,9 @@ class StrictListing(object):
                 self.is_directory,
                 # No propstat at all means the response stated nothing about the
                 # resource, which is not evidence that it is there.
-                self.resource_status_is_2xx and self.usable_propstats > 0))
+                (self.resource_status is None or 200 <= self.resource_status <= 299)
+                and self.usable_propstats > 0,
+                self.resource_status))
         elif local == "response":
             # A <response> anywhere but directly under <multistatus> REFUSES the
             # document. RFC 4918 puts it exactly one level down, so a deeper one
@@ -11511,6 +11670,15 @@ except expat.ExpatError:
 if not listing.saw_multistatus:
     verdict("REFUSED:malformedBody")
 
+if probe_missing:
+    # FileServerClient.multistatusWitnessesAbsence. A property can be
+    # missing on a collection that exists, so only its own status counts.
+    if len(listing.responses) == 1:
+        href, _, _, status = listing.responses[0]
+        if status in (404, 410) and resolve(href) is SELF_ROW:
+            verdict("MISS")
+    verdict("UNPROVEN")
+
 
 def one_name(text):
     """A name reduced to the single form every comparison here uses.
@@ -11528,7 +11696,7 @@ def one_name(text):
 
 entries = []
 seen = set()
-for href, is_directory, is_usable in listing.responses:
+for href, is_directory, is_usable, _ in listing.responses:
     resolved = resolve(href)
     if resolved is None:
         verdict("REFUSED:entryOutsideCollection")
@@ -11556,11 +11724,32 @@ PY
 # it" would blame the file server for this machine.
 strict_listing_verdict() {
   local out
-  out=$(SLV_URL="$1" SLV_WANT="$2" python3 -c "$STRICT_LISTING_MIRROR" 2>/dev/null) || out=""
+  out=$(SLV_MODE=listing SLV_URL="$1" SLV_WANT="$2" python3 -c "$STRICT_LISTING_MIRROR" 2>/dev/null) || out=""
   case "$out" in
     PRESENT|ABSENT|REFUSED:*) printf '%s' "$out" ;;
     *) printf 'REFUSED:harness' ;;
   esac
+}
+
+# Both setup and --files use the same test for an absent collection. Keep
+# the caller's own curl wrapper for its credentials, timeout and proxy policy.
+# Normalize ONLY a proven multistatus miss to 404. Other statuses pass through.
+webdav_collection_code() { # <url> <depth> <curl wrapper> <wrapper args…>
+  local url="$1" depth="$2" body code verdict rc=0
+  shift 2
+  body=$(mktemp "${TMPDIR:-/tmp}/conduck-collection.XXXXXX" 2>/dev/null) || { printf '000'; return 0; }
+  code=$("$@" -X PROPFIND -H "Depth: $depth" --max-filesize 16384 \
+    -o "$body" -w '%{http_code}' "$url" 2>/dev/null) || rc=$?
+  if [ "$rc" != "0" ]; then
+    # An oversized 404 page still has an authoritative status line.
+    if [ "$rc" != "63" ] || [ "$code" != "404" ]; then code=000; fi
+  elif [ "$code" = "207" ]; then
+    verdict=$(SLV_MODE=collection SLV_URL="$url" SLV_WANT="" \
+      python3 -c "$STRICT_LISTING_MIRROR" < "$body" 2>/dev/null) || verdict=""
+    [ "$verdict" != "MISS" ] || code=404
+  fi
+  rm -f "$body" 2>/dev/null
+  printf '%s' "${code:-000}"
 }
 
 # The other half of the canary, and the half a byte comparison cannot supply:
@@ -11745,8 +11934,7 @@ agent_file_probe() {
   # rather than merging them, because "that name is taken" and "this server does
   # not do WebDAV listings" send an operator to completely different places.
   for dir in "$dirkey" "$boxkey"; do
-    code=$(curl_fs_with_timeout 5 -X PROPFIND -H 'Depth: 0' \
-      -o /dev/null -w '%{http_code}' "$FS_URL/$dir/" 2>/dev/null || true)
+    code=$(webdav_collection_code "$FS_URL/$dir/" 0 curl_fs_with_timeout 5)
     case "$code" in
       404) ;;
       2??)
@@ -11956,7 +12144,14 @@ curl_gw() { # curl_gw <curl args…>
   # a secret nor make curl read/write files absent from our effects manifest.
   # Diagnostics additionally refuse ALL proxy environment variables because
   # they promise "direct to the server you gave me, nothing else".
-  if $DOCTOR || $COMPAT; then extra+=(--noproxy '*'); fi
+  # A LAN URL can also be the final setup URL. Keep unencrypted credentials
+  # out of a system proxy even after the diagnostic flags have been cleared.
+  local arg
+  for arg in "$@"; do
+    if $DOCTOR || $COMPAT || [[ "$arg" == [Hh][Tt][Tt][Pp]://* ]]; then
+      extra+=(--noproxy '*'); break
+    fi
+  done
   # ${extra[@]+…} guard: expanding an empty array under `set -u` is an error in bash 3.2.
   if [ "$GW_AUTH" = "bearer" ]; then
     credential_value_safe "$GW_TOKEN" || return 2
@@ -12103,6 +12298,10 @@ sys.exit(0 if ids else 5)' 2>/dev/null)
 curl_fs_with_timeout() { # curl_fs_with_timeout <max-seconds> <curl args…>
   local max_time="$1"; shift
   credential_value_safe "$FS_CRED" || return 2
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == [Hh][Tt][Tt][Pp]://* ]]; then set -- --noproxy '*' "$@"; break; fi
+  done
   local cred="$FS_CRED"; cred="${cred//\\/\\\\}"; cred="${cred//\"/\\\"}"   # curl-config quoting
   printf 'user = "conduck:%s"\n' "$cred" \
     | curl -q -sS --max-time "$max_time" --config - "$@"
@@ -12255,11 +12454,8 @@ gw_403_route_note() { # reads GW_AUTH / GW_LOCAL_PORT / MODELS_CURL_RC / MODELS_
   # consults only "localhost", this machine's hostname, and the .localhost/.local/
   # .internal suffixes). Sending the operator to a setting that changes nothing is the
   # same defect as blaming a token they never configured, so it is disarmed by name.
-  # The second cure is real for the same source reason: the middleware skips the Host
-  # check entirely when the listening address is not loopback.
-  note "OLLAMA_ORIGINS does not help here — it sets browser CORS, not this check. Ollama does skip the"
-  note "check when it listens on a non-loopback address (OLLAMA_HOST=0.0.0.0), which also opens that port"
-  note "to everything that can reach this machine — so rewriting Host on the front is the safer of the two."
+  note "OLLAMA_ORIGINS controls browser CORS. It cannot change this check."
+  note "Keep Ollama on loopback and use a private network or an authenticated reverse proxy."
 }
 
 # A 5xx on a KEYLESS run is not reliably a server fault. Some servers mishandle a MISSING
@@ -13316,28 +13512,19 @@ d_say() { local id="$1"; shift; say "    [$id] $*"; }
 # stdin: a response body -> 0 iff it's the contract's OpenAI error shape,
 # {"error": {"message": "<non-empty>", "type": "<non-empty>", …}}. A bare
 # {"error":{}} or a message-only body is NOT enough — the contract requires
-# both fields. Used by the 401 soft-warn and every decline/reject grader, so
-# all judge "is this a real error body?" the same way.
+# both fields. When a decline requires a machine code, check it in the same
+# strict JSON parse. Python accepts NaN and infinities by default.
 doctor_is_openai_error() {
   python3 -c 'import json,sys
-try: d = json.load(sys.stdin)
+def bad(value): raise ValueError(value)
+try: d = json.load(sys.stdin, parse_constant=bad)
 except Exception: sys.exit(1)
 e = d.get("error") if isinstance(d, dict) else None
 ok = (isinstance(e, dict)
       and isinstance(e.get("message"), str) and e.get("message")
-      and isinstance(e.get("type"), str) and e.get("type"))
-sys.exit(0 if ok else 1)' 2>/dev/null
-}
-
-# stdin: a response body; $1: a required machine code -> 0 iff error.code is
-# EXACTLY that string. The stable codes are what clients key on (prose is
-# free-form) — "looks like it declined" is not machine-verifiable, the code is.
-doctor_error_code() {
-  python3 -c 'import json,sys
-try: d = json.load(sys.stdin)
-except Exception: sys.exit(1)
-e = d.get("error") if isinstance(d, dict) else None
-sys.exit(0 if isinstance(e, dict) and e.get("code") == sys.argv[1] else 1)' "$1" 2>/dev/null
+      and isinstance(e.get("type"), str) and e.get("type")
+      and (not sys.argv[1] or e.get("code") == sys.argv[1]))
+sys.exit(0 if ok else 1)' "${1:-}" 2>/dev/null
 }
 
 # 0 iff $1 is application/json — case-insensitive, parameters tolerated
@@ -14575,8 +14762,7 @@ print(json.dumps({"messages": [{"role": "user", "content": "Reply with exactly: 
     || die "Could not build the test request (python3 failed)."
   if doctor_chat_eval "$payload"; then
     if [ "$count" -gt 1 ]; then bogus="accepted"; else bogus="ignored"; fi
-  elif [ "$DCC_CODE" = "400" ] && printf '%s' "$DCC_BODY" | doctor_is_openai_error \
-       && printf '%s' "$DCC_BODY" | doctor_error_code "model_not_found"; then
+  elif [ "$DCC_CODE" = "400" ] && printf '%s' "$DCC_BODY" | doctor_is_openai_error "model_not_found"; then
     bogus="rejected"
   else
     bogus="fail"; bogus_reason="$DCE_REASON"
@@ -14774,8 +14960,7 @@ doctor_image_input_check() {
     doctor_carried_model_note "$id" "$DOCTOR_MODEL_LANE_ID"
     return 1
   fi
-  if [ "$DCC_CODE" = "400" ] && printf '%s' "$DCC_BODY" | doctor_is_openai_error \
-     && printf '%s' "$DCC_BODY" | doctor_error_code "image_unsupported"; then
+  if [ "$DCC_CODE" = "400" ] && printf '%s' "$DCC_BODY" | doctor_is_openai_error "image_unsupported"; then
     DOCTOR_IMAGE_INPUT="DECLINED"
     d_ok "$id" "image input — declined with HTTP 400 + code \"image_unsupported\" (honest refusal, allowed)"
     doctor_carried_model_note "$id" "$DOCTOR_MODEL_LANE_ID"
@@ -14837,14 +15022,14 @@ doctor_image_input_check() {
 # absent, name them once, and read back only what the agent put there.
 #
 # Safety: every artifact name carries a per-run nonce and the recognizable
-# conduck-check- prefix; targets are REGISTERED before creation and removed
+# conduck-check- prefix; targets are registered for cleanup and removed
 # by exact name only (never a glob); direct-disk operations revalidate the
 # folder's pinned device+inode first; cleanup failure is ERROR, not silence.
 
 DF_URL=""; DF_DIR=""; DF_CRED=""; DF_USER="conduck"
 DF_DEV_INO=""      # "<dev>:<ino>" pinned at resolve time — every direct disk op revalidates
 DF_RUN=""          # per-run namespace nonce; every artifact name carries it
-DF_ARTS=()         # "tier<TAB>kind<TAB>relkey" — registered BEFORE creation; tier T|A, kind file|dir
+DF_ARTS=()         # "tier<TAB>kind<TAB>relkey" — tier T|A, kind file|dir
 # A literal newline in a plain variable. The delete pass builds a newline-
 # delimited key list and tests it INSIDE $(…), where bash 3.2 — the shell macOS
 # ships — cannot parse a `case` at all: it reads the first pattern's ")" as the
@@ -14861,11 +15046,9 @@ DF_WROTE=false     # true once a mutating operation could have created something
 DF_BOX_OUTER=""    # first segment  — "conduck-check-<run>-out"
 DF_BOX=""          # both segments  — "<outer>/out-<32hex>"
 DF_OKEY=""         # the sentinel's full relative key inside the box
-# Tier 1's negative control, consumed by tier 2. A lane that answers 207 for a
-# collection which cannot exist cannot witness the box's absence either, and
-# tier 2 has to say THAT rather than "the folder was already there" — the two
-# send an operator to completely different places.
+# Tier 1's negative control, consumed by tier 2.
 DF_ABSENCE_TRUSTED=false
+DF_FLAT_UPLOAD=false
 df_register() { DF_ARTS+=("$1"$'\t'"$2"$'\t'"$3"); }
 
 # The file lane's own curl: same egress isolation as the chat probes (`-q`
@@ -14890,7 +15073,7 @@ doctor_curl_fs() { # doctor_curl_fs <real|wrong|none> <curl args…>
 }
 doctor_fs_code() { # doctor_fs_code <real|wrong|none> [curl args…] <url> -> echoes 3-digit code, 000 on transport failure
   local code
-  code=$(doctor_curl_fs "$1" -o /dev/null -w '%{http_code}' "${@:2}" 2>/dev/null) || true
+  code=$(doctor_curl_fs "$1" -o /dev/null -w '%{http_code}' "${@:2}" 2>/dev/null) || code=000
   case "$code" in [0-9][0-9][0-9]) printf '%s' "$code" ;; *) printf '000' ;; esac
 }
 # The ONE door for every mutating WebDAV verb (PUT, MKCOL) — same contract as
@@ -14900,11 +15083,24 @@ doctor_fs_code() { # doctor_fs_code <real|wrong|none> [curl args…] <url> -> ec
 # record is exactly what FILES_WRITE_THROUGH exists to catch), so any status
 # counts. A 000 means no server answered at all: nothing can have been created,
 # and a later DELETE to the same silent lane cannot remove anything either.
-doctor_fs_write() { # doctor_fs_write <real|wrong|none> [curl args…] <url> -> echoes 3-digit code
-  local code
-  code=$(doctor_fs_code "$@")
-  [ "$code" = "000" ] || DF_WROTE=true
-  printf '%s' "$code"
+doctor_fs_write() { # <result variable> <real|wrong|none> [curl args…] <url>
+  # A command substitution around this function loses DF_WROTE on return.
+  local result
+  result=$(doctor_fs_code "${@:2}")
+  [ "$result" = "000" ] || DF_WROTE=true
+  printf -v "$1" '%s' "$result"
+}
+
+# Keep bytes out of shell variables: command substitution strips final LFs.
+doctor_fs_download_matches() { # <url> <expected file>
+  local download status matched=false
+  download=$(mktemp "${TMPDIR:-/tmp}/conduck-download.XXXXXX" 2>/dev/null) || return 1
+  if status=$(doctor_curl_fs real --max-filesize 1048576 -o "$download" -w '%{http_code}' "$1" 2>/dev/null) \
+      && [ "$status" = "200" ] && cmp -s "$2" "$download"; then
+    matched=true
+  fi
+  rm -f "$download" 2>/dev/null
+  $matched
 }
 
 doctor_files_dir_ok() { # the pinned-identity gate before EVERY direct disk operation
@@ -15029,7 +15225,15 @@ doctor_files_resolve() {
     src="saved profile"
     out=$(python3 - "$GW_URL" "$STATE_DIR" <<'PY' 2>/dev/null
 import glob, json, os, sys
-want = sys.argv[1].rstrip("/").lower()
+from urllib.parse import urlsplit
+
+def endpoint(url):
+    # A path can identify a different gateway on the same host. Only fold
+    # scheme and authority when choosing a folder for a mutating check.
+    u = urlsplit(url)
+    return (u.scheme.lower(), u.netloc.lower(), u.path.rstrip("/"), u.query, u.fragment)
+
+want = endpoint(sys.argv[1])
 hits = []
 for pf in sorted(glob.glob(os.path.join(sys.argv[2], "profile-*.json"))):
     try:
@@ -15038,7 +15242,10 @@ for pf in sorted(glob.glob(os.path.join(sys.argv[2], "profile-*.json"))):
         continue
     gw = d.get("gateway") or {}
     fs = d.get("fileServer")
-    url = (gw.get("url") or "").rstrip("/").lower()
+    try:
+        url = endpoint(gw.get("url") or "")
+    except (ValueError, TypeError, AttributeError):
+        continue
     if url == want and isinstance(fs, dict):
         hits.append((gw.get("id") or "", str(fs.get("localPort") or ""), fs.get("folder") or ""))
 if len(hits) != 1:
@@ -15124,7 +15331,7 @@ PY
 
 # Tier 1 — transport. Sets DOCTOR_FILE_TRANSPORT.
 doctor_files_transport() {
-  local tfail=0 terr=0 disk_ok=true code out body tmpd tmp uprobe hdrs
+  local tfail=0 terr=0 disk_ok=true code out tmpd tmp uprobe hdrs
   local wkey="conduck-check-$DF_RUN-wt.txt"
   local fkey="conduck-check-$DF_RUN-fresh.txt"
   local ukey1="conduck-check-$DF_RUN-unauth-none.txt"
@@ -15164,7 +15371,7 @@ doctor_files_transport() {
   # write-through: PUT over WebDAV must land byte-identical in the folder.
   df_register T file "$wkey"
   printf '%s\n' "$wt_nonce" > "$tmp"
-  code=$(doctor_fs_write real -T "$tmp" "$DF_URL/$wkey")
+  doctor_fs_write code real -T "$tmp" "$DF_URL/$wkey"
   local wt_ok=false
   case "$code" in
     2??)
@@ -15207,14 +15414,14 @@ doctor_files_transport() {
   fi
   df_register T file "$ukey1"
   printf 'conduck-check unauth probe\n' > "$uprobe"
-  code=$(doctor_fs_write none -T "$uprobe" "$DF_URL/$ukey1")
+  doctor_fs_write code none -T "$uprobe" "$DF_URL/$ukey1"
   case "$code" in
     401|403) d_ok FILES_AUTH_WRITE_MISSING "PUT without a password is refused (HTTP $code)" ;;
     2??)     d_bad FILES_AUTH_WRITE_MISSING "PUT with NO password was ACCEPTED (HTTP $code) — anyone can write into this folder"; tfail=$((tfail+1)) ;;
     *)       d_bad FILES_AUTH_WRITE_MISSING "PUT without a password answered HTTP $code (expected 401/403)"; tfail=$((tfail+1)) ;;
   esac
   df_register T file "$ukey2"
-  code=$(doctor_fs_write wrong -T "$uprobe" "$DF_URL/$ukey2")
+  doctor_fs_write code wrong -T "$uprobe" "$DF_URL/$ukey2"
   case "$code" in
     401|403) d_ok FILES_AUTH_WRITE_WRONG "PUT with a WRONG password is refused (HTTP $code)" ;;
     2??)     d_bad FILES_AUTH_WRITE_WRONG "PUT with a WRONG password was ACCEPTED (HTTP $code)"; tfail=$((tfail+1)) ;;
@@ -15227,32 +15434,35 @@ doctor_files_transport() {
   # with a 404 for the future name FIRST — on a cold cache even the broken
   # 5-minute default answers instantly, and this check exists to catch it.
   if $disk_ok; then
-    df_register T file "$fkey"
     code=$(doctor_fs_code real -r 0-0 "$DF_URL/$fkey")
     if [ "$code" = "404" ]; then
       # Revalidate the pinned folder identity IMMEDIATELY before the direct
       # write — the resolve-time check is several network round-trips old.
       if doctor_files_dir_ok; then
-        # O_CREAT lands the name before the write can fail, so the create COUNTS
-        # from here on whether or not it reports OK.
-        DF_WROTE=true
+        # O_EXCL proves ownership. A failed open, even after an HTTP miss,
+        # must never register somebody else's file for cleanup.
         out=$(python3 - "$DF_DIR" "$fkey" <<'PY' 2>/dev/null
 import os, secrets, sys
 p = os.path.join(sys.argv[1], sys.argv[2])
 fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o644)
+print("CREATED", flush=True)
 os.write(fd, ("conduck-check freshness " + secrets.token_hex(16) + "\n").encode())
 os.fsync(fd)
 os.close(fd)
 print("OK")
 PY
 )
+        if [[ "$out" == CREATED* ]]; then
+          df_register T file "$fkey"
+          DF_WROTE=true
+        fi
       else
         out="UNSAFE"
       fi
       if [ "$out" = "UNSAFE" ]; then
         d_bad FILES_READ_FRESH "the folder failed its identity check right before the direct write — refusing"
         terr=$((terr+1))
-      elif [ "$out" = "OK" ]; then
+      elif [ "$out" = $'CREATED\nOK' ]; then
         local t0 now elapsed first=""
         t0=$(python3 -c 'import time; print("%.3f" % time.monotonic())')
         while :; do
@@ -15309,58 +15519,46 @@ PY
     note "  [FILES_PROBE_COMPAT] skipped — need the write-through file to probe against."
   fi
 
-  # nested folders: a REQUIREMENT, not a capability. Conduck names a per-reply
-  # destination two segments deep and creates neither, so a lane that cannot
-  # hold such a path cannot deliver — there is no flat fallback to degrade into.
-  #
-  # THE NESTED PUT PLUS A BYTE-ECHOING GET IS THE VERDICT; MKCOL is best-effort
-  # and only breaks the tie when that PUT is refused. That is the app's own rule
-  # (`FileServerClient.probeFolderCapability`: PUT 2xx + echo -> capable; a
-  # 403/405/409 PUT is a folder REJECTION only where the collection provably
-  # existed, and otherwise proves nothing). A WebDAV server that creates missing
-  # parents on PUT and refuses MKCOL carries this lane perfectly, so grading it
-  # on the MKCOL answer alone fails a lane that works.
-  df_register T file "$nkey/n.txt"
-  df_register T dir "$nkey"
+  # Inbound uploads can fall back to a flat key. The agent must still create
+  # both output segments and serve a readable listing in the next tier.
   local nested_ok=false mkcol_code mkcol_made=false
-  mkcol_code=$(doctor_fs_write real -X MKCOL "$DF_URL/$nkey/")
-  # Conclusive-created is 2xx ONLY. RFC 4918 reads 405 as "the collection is
-  # already there", and the app takes it that way because its probe collection
-  # has a FIXED name an earlier run may have made; this one carries a per-run
-  # nonce that nothing can have created, so here a 405 can only mean the method
-  # itself is refused.
-  case "$mkcol_code" in 2??) mkcol_made=true ;; esac
-  printf 'conduck-check nested probe\n' > "$tmp"
-  code=$(doctor_fs_write real -T "$tmp" "$DF_URL/$nkey/n.txt")
-  body=$(doctor_curl_fs real "$DF_URL/$nkey/n.txt" 2>/dev/null) || body=""
-  # Four outcomes, four different repairs: the nested write landing and reading
-  # back correctly, reading back empty, reading back wrong, and being refused.
-  # A single message carrying only the PUT's status prints "(HTTP 201)" next to
-  # a failure, which reads as if the 201 is the problem — so the status stays
-  # where it IS the finding, and the read-back failures name the read instead.
-  if [ "${code#2}" != "$code" ]; then
-    if [ "$body" = "conduck-check nested probe" ]; then
+  doctor_fs_write mkcol_code real -X MKCOL "$DF_URL/$nkey/"
+  # 405 can mean "already exists". Only authorize a recursive DELETE on
+  # a collection we created, or a confirmed miss before an auto-creating PUT.
+  if [ "$mkcol_code" = "201" ]; then mkcol_made=true; fi
+  if $mkcol_made || [ "$(webdav_collection_code "$DF_URL/$nkey/" 0 doctor_curl_fs real)" = "404" ]; then
+    df_register T file "$nkey/n.txt"
+    df_register T dir "$nkey"
+    printf 'conduck-check nested probe\n' > "$tmp"
+    doctor_fs_write code real -T "$tmp" "$DF_URL/$nkey/n.txt"
+  else
+    code=""
+  fi
+  if [ -z "$code" ]; then
+    d_bad FILES_NESTED "could not confirm the probe folder was created or absent (MKCOL HTTP $mkcol_code). Left it untouched."
+    terr=$((terr+1))
+  elif [ "${code#2}" != "$code" ]; then
+    if doctor_fs_download_matches "$DF_URL/$nkey/n.txt" "$tmp"; then
       if $mkcol_made; then
         d_ok FILES_NESTED "nested folders supported (MKCOL + PUT + GET round-trip)"
       else
         d_ok FILES_NESTED "nested folders supported — MKCOL answered HTTP $mkcol_code, and the nested PUT + GET round-trip works anyway (this server creates the missing parent itself)"
       fi
       nested_ok=true
-    elif [ -z "$body" ]; then
-      d_bad FILES_NESTED "the nested PUT succeeded (HTTP $code), but reading the file back returned no bytes"; tfail=$((tfail+1))
     else
-      d_bad FILES_NESTED "the nested PUT succeeded (HTTP $code), but the file reads back with different content"; tfail=$((tfail+1))
+      d_bad FILES_NESTED "the nested PUT succeeded (HTTP $code), but GET did not return HTTP 200 with the same bytes"; tfail=$((tfail+1))
     fi
+  elif $wt_ok && [[ "$code" == 403 || "$code" == 405 || "$code" == 409 ]] \
+      && [[ "$mkcol_code" == 2?? || "$mkcol_code" == 403 || "$mkcol_code" == 405 || "$mkcol_code" == 501 ]]; then
+    DF_FLAT_UPLOAD=true
+    d_ok FILES_NESTED "nested PUT refused (HTTP $code) — Conduck can upload flat. The agent still has to create the reply folder."
   elif $mkcol_made; then
     d_bad FILES_NESTED "MKCOL created the folder, but a PUT inside it answered HTTP $code"; tfail=$((tfail+1))
   elif [ "$code" = "000" ] || [ "$mkcol_code" = "000" ]; then
     d_bad FILES_NESTED "no answer to the nested probe (MKCOL HTTP $mkcol_code, PUT HTTP $code) — transport trouble, not a capability verdict"
     tfail=$((tfail+1))
   else
-    d_bad FILES_NESTED "this server refuses to create folders (MKCOL answered HTTP $mkcol_code) and refused the nested PUT as well (HTTP $code)"
-    d_say FILES_NESTED "(Conduck names <conversation>/out-<nonce> for every reply that may return a file and"
-    d_say FILES_NESTED " creates neither segment — the agent does. A lane that cannot hold a two-segment path"
-    d_say FILES_NESTED " has no delivery route at all; there is no flat fallback.)"
+    d_bad FILES_NESTED "could not verify uploads (MKCOL HTTP $mkcol_code, nested PUT HTTP $code)"
     tfail=$((tfail+1))
   fi
 
@@ -15377,11 +15575,11 @@ PY
   # folder adds is the half that matters — with it, the control proves the answer
   # holds INSIDE a subfolder rather than only at the root.
   local control_ok=false lout
-  code=$(doctor_fs_code real -X PROPFIND -H 'Depth: 1' "$DF_URL/$akey/")
+  code=$(webdav_collection_code "$DF_URL/$akey/" 1 doctor_curl_fs real)
   case "$code" in
     404) control_ok=true; DF_ABSENCE_TRUSTED=true ;;
     207)
-      d_bad FILES_LISTING "PROPFIND answered 207 for a folder that cannot exist — this lane cannot say no"
+      d_bad FILES_LISTING "PROPFIND answered 207 for a folder that cannot exist without confirming that it is absent"
       d_say FILES_LISTING "(a catch-all answer makes every listing unfalsifiable: the app could neither prove a"
       d_say FILES_LISTING " reply's folder fresh before the turn nor trust what it reads back after one)"
       tfail=$((tfail+1)) ;;
@@ -15390,10 +15588,12 @@ PY
       d_say FILES_LISTING "(rclone serve webdav answers it; ngx_http_dav_module and stock Caddy file_server do not)"
       tfail=$((tfail+1)) ;;
     000) d_bad FILES_LISTING "no answer to PROPFIND — transport trouble, not a capability verdict"; tfail=$((tfail+1)) ;;
-    *)   d_bad FILES_LISTING "PROPFIND on a folder that cannot exist answered HTTP $code (expected a definite 404)"; tfail=$((tfail+1)) ;;
+    *)   d_bad FILES_LISTING "PROPFIND on a folder that cannot exist answered HTTP $code (expected a definite miss)"; tfail=$((tfail+1)) ;;
   esac
   if ! $control_ok; then
     :
+  elif $DF_FLAT_UPLOAD; then
+    d_ok FILES_LISTING "PROPFIND confirmed the missing folder. FILE_E2E checks the contents of the folder the agent creates."
   elif ! $nested_ok; then
     # FILES_NESTED already carries this lane's red; a second one for the same
     # missing folder would double-count the finding, and a GREEN here would
@@ -15402,7 +15602,7 @@ PY
   else
     lout=$(doctor_fs_lists_entry "$nkey" "n.txt")
     case "$lout" in
-      OK) d_ok FILES_LISTING "PROPFIND Depth: 1 lists a folder's contents in a body the app accepts, and a folder that cannot exist INSIDE that folder answers 404" ;;
+      OK) d_ok FILES_LISTING "PROPFIND Depth: 1 lists a folder's contents in a body the app accepts and reports a definite miss inside it" ;;
       MISSING)
         d_bad FILES_LISTING "PROPFIND Depth: 1 answered 207 but did not list the file that folder holds"
         d_say FILES_LISTING "(a folder the server cannot read into answers with only the collection itself —"
@@ -15470,17 +15670,18 @@ doctor_files_agent() {
   # Input rides the REAL lane shape: a per-conversation folder + the
   # <8hex>__<name> stored-key form. MKCOL unsupported -> the app's flat
   # fallback, and the doctor follows it.
-  df_register A dir "conduck-check-$DF_RUN"
   used_key="$ikey"
-  code=$(doctor_fs_write real -X MKCOL "$DF_URL/conduck-check-$DF_RUN/")
+  code=""
+  if ! $DF_FLAT_UPLOAD; then
+    doctor_fs_write code real -X MKCOL "$DF_URL/conduck-check-$DF_RUN/"
+  fi
   if [ "$code" = "201" ]; then
-    df_register A file "$ikey"
-    code=$(doctor_fs_write real -T "$tmp" "$DF_URL/$ikey")
+    df_register A dir "conduck-check-$DF_RUN"
   else
     used_key="conduck-check-$DF_RUN-${ih}__input-$DF_RUN.txt"
-    df_register A file "$used_key"
-    code=$(doctor_fs_write real -T "$tmp" "$DF_URL/$used_key")
   fi
+  df_register A file "$used_key"
+  doctor_fs_write code real -T "$tmp" "$DF_URL/$used_key"
   if [ "${code#2}" = "$code" ]; then
     # WebDAV upload failed — place the input directly on disk so the agent
     # tier can still produce evidence (independence from a broken transport).
@@ -15490,6 +15691,10 @@ doctor_files_agent() {
     # status is the only thing that separates them.
     local uwhy="HTTP $code"
     [ "$code" = "000" ] && uwhy="no answer"
+    if [ "$DOCTOR_FILE_TRANSPORT" = "PASS" ]; then
+      d_bad FILES_WRITE_THROUGH "the initial probe succeeded but uploading the agent's input failed ($uwhy)"
+      DOCTOR_FILE_TRANSPORT="FAIL"
+    fi
     # Revalidate the pin immediately before this direct write, same as the
     # freshness create: the entry check is several probes old by now.
     doctor_files_dir_ok || {
@@ -15522,18 +15727,14 @@ PY
 
   # BOTH segments of the box must be provably absent before the turn, or the run
   # measures nothing: a folder that already exists could be anyone's, and its
-  # contents could predate the request. Both are registered first anyway — the
-  # registry states INTENT, and a name that was never created answers its DELETE
-  # with a 404, which cleanup already reads as removed.
+  # contents could predate the request. Register neither until every preflight
+  # check passes: cleanup of a registered collection can recursively delete it.
   #
   # PROPFIND rather than a GET, because that is the verb the app finds a
   # returned file with, and a directory GET answers a different question on a
-  # server that renders indexes. A definite 404 is only meaningful once the
+  # server that renders indexes. A definite miss is only meaningful once the
   # negative control in tier 1 proved this lane CAN say no, so a disqualified
   # control is reported as itself rather than as a collision.
-  df_register A dir "$DF_BOX_OUTER"
-  df_register A dir "$DF_BOX"
-  df_register A file "$okey"
   if ! $DF_ABSENCE_TRUSTED; then
     d_bad FILE_COPY_BYTES "this server's listing route never proved it can report a folder ABSENT, so a fresh one could not be witnessed"
     d_say FILE_COPY_BYTES "(see FILES_LISTING — no agent turn was sent, because a folder this run cannot prove empty"
@@ -15541,11 +15742,11 @@ PY
     DOCTOR_FILE_ACCESS="ERROR"; rm -f "$tmp" 2>/dev/null; return 0
   fi
   for dir in "$DF_BOX_OUTER" "$DF_BOX"; do
-    code=$(doctor_fs_code real -X PROPFIND -H 'Depth: 0' "$DF_URL/$dir/")
+    code=$(webdav_collection_code "$DF_URL/$dir/" 0 doctor_curl_fs real)
     case "$code" in
       404) ;;
       2??)
-        d_bad FILE_COPY_BYTES "the randomized folder $dir already exists before the turn — collision, refusing"
+        d_bad FILE_COPY_BYTES "the randomized folder $dir was not confirmed absent before the turn (HTTP $code) — refusing"
         DOCTOR_FILE_ACCESS="ERROR"; rm -f "$tmp" 2>/dev/null; return 0 ;;
       *)
         d_bad FILE_COPY_BYTES "PROPFIND on the reply's folder answered HTTP $code before the turn — cannot prove it fresh"
@@ -15603,6 +15804,9 @@ PY
   say "  The file sentinel — one real turn against model '$(safe_display "$MODELS_FIRST_ID" 60)': the agent must create"
   say "  the two-part folder this turn names and copy a small input file into it. Agents can be slow;"
   say "  I wait up to 5 minutes…"
+  df_register A dir "$DF_BOX_OUTER"
+  df_register A dir "$DF_BOX"
+  df_register A file "$okey"
   DF_AGENT_RAN=true
   local turn_ok=false shape_reason=""
   if doctor_chat_eval "$payload"; then turn_ok=true; else shape_reason="$DCE_REASON"; fi
@@ -15663,12 +15867,16 @@ PY
         # Discoverable at the app's moment — now the byte-faithful download.
         # A separate step on purpose: the app's landing probe is a listing, so
         # the full GET proves fidelity without claiming to BE landing behavior.
-        local dl; dl=$(doctor_curl_fs real "$DF_URL/$okey" 2>/dev/null) || dl=""
-        if [ "$dl" = "$content" ]; then
+        # With flat uploads the transport probe could not create a parent.
+        # Repeat its negative control inside the agent's actual parent.
+        if $DF_FLAT_UPLOAD && [ "$(webdav_collection_code "$DF_URL/$DF_BOX_OUTER/absent-$ih/" 1 doctor_curl_fs real)" != "404" ]; then
+          d_bad FILE_E2E "PROPFIND could not confirm a missing sibling of the agent's reply folder"
+          DOCTOR_FILE_E2E="FAIL"
+        elif doctor_fs_download_matches "$DF_URL/$okey" "$tmp"; then
           d_ok FILE_E2E "the reply's folder listed the output the instant the reply landed, and it downloads byte-faithful"
           DOCTOR_FILE_E2E="PASS"
         else
-          d_bad FILE_E2E "the listing named the file, but the downloaded bytes differ from the on-disk output"
+          d_bad FILE_E2E "the listing named the file, but GET did not return HTTP 200 with the exact on-disk bytes"
           DOCTOR_FILE_E2E="FAIL"
         fi ;;
       MISSING)
@@ -16115,7 +16323,7 @@ run_doctor_files() {
   say "  sentinel into it), file_e2e (the app-shaped immediate delivery probe). This is the one"
   say "  adapter-check profile that MUTATES: small conduck-check-* files and folders are written to"
   say "  and removed from the shared folder."
-  DF_RUN=$(python3 -c 'import secrets; print(secrets.token_hex(4))' 2>/dev/null)
+  DF_RUN=$(python3 -c 'import secrets; print(secrets.token_hex(16))' 2>/dev/null)
   if [ -z "$DF_RUN" ]; then
     d_bad FILES_CONFIG "could not generate a run nonce (python3 failed)"
     DOCTOR_FILE_TRANSPORT="ERROR"; return 0
@@ -20603,6 +20811,10 @@ show_qr_assert_mapping() { # show_qr_assert_mapping <host-lc> <https-port> <loca
     note "live:     no live mapping for $host:$port"
     return 1
   fi
+  if [ "$proxy" = "<shared>" ]; then
+    bad "The $label needs a dedicated root route. Check the names and paths on port $port in 'tailscale serve status'."
+    return 1
+  fi
   if [ "$proxy" != "$wantproxy" ] || [ "$verb" != "$wantverb" ]; then
     bad "The $label's exposure changed since this profile was saved."
     note "expected: $host:$port → $wantproxy ($wantverb)"
@@ -22168,6 +22380,14 @@ manage_forget_grade_route() { # <id> <url> <lport> <verb> <label> <role> <claime
     [ "$p" = "$cand_port" ] || continue
     nrows=$((nrows+1)); mhost="$h"; mverb="$v"; mproxy="$x"
   done
+  # A shared port deliberately hides its individual proxies from matching.
+  # Still disclose a moved public route even if the saved port is now empty.
+  for line in ${TS_SHARED_FUNNELS[@]+"${TS_SHARED_FUNNELS[@]}"}; do
+    if [ -n "$lport" ] && [ "${line#*$'\t'}" = "$cand_proxy" ] && [ "${line%%$'\t'*}" != "$cand_port" ]; then
+      FGT_REPORT+=("$label"$'\t'"$safe_url"$'\t'"127.0.0.1:$lport is also PUBLIC on shared port ${line%%$'\t'*}. Review its paths in 'tailscale funnel status'")
+      break
+    fi
+  done
   # THE silence rule. Nothing live sits on this setup's saved port and nothing live
   # forwards to its backend, so there is nothing open and nothing to warn about.
   if [ "$nrows" -eq 0 ] && ! $proxy_seen; then return 0; fi
@@ -22197,8 +22417,8 @@ manage_forget_grade_route() { # <id> <url> <lport> <verb> <label> <role> <claime
   fi
   # Condition 4. A route this script created always carries exactly one handler, so
   # refusing a multi-handler port never costs a true close.
-  if [ "$(ts_handler_count "$cand_host" "$cand_port")" != "1" ]; then
-    FGT_REPORT+=("$label"$'\t'"$safe_url"$'\t'"that address serves more than one path on this machine, and closing the port would take the others with it")
+  if [ "$mproxy" = "<shared>" ] || [ "$(ts_handler_count "$cand_host" "$cand_port")" != "1" ]; then
+    FGT_REPORT+=("$label"$'\t'"$safe_url"$'\t'"this port lacks a dedicated root route. Check the paths and public Funnel settings before closing anything")
     return 0
   fi
   # Condition 5. Same port, different destination — or the same destination reached
@@ -22440,6 +22660,11 @@ manage_forget() { # manage_forget <id>
             read_exposure_record "$f" || { unreadable+=("$f"); continue; }
             if [ "$REC_GWID" = "unknown" ]; then unattributed=$((unattributed+1)); continue; fi
             [ "$REC_GWID" = "$id" ] || continue
+            if [ "$(ts_target_for_port "$REC_PORT")" = shared ]; then
+              warn "Port $REC_PORT from a recorded exposure is now shared. Its routes and record will be left alone."
+              warn "Check 'tailscale funnel status' for any public exposure."
+              continue
+            fi
             exposure_record_is_live || continue
             live+=("$REC_PORT"$'\t'"$REC_AVERB"$'\t'"$REC_PRIOR")
             files+=("$f")
@@ -22705,7 +22930,7 @@ manage_forget_apply() { # manage_forget_apply <id> <pf> <credf> <envf> <unit> <d
   # `disclosed` sits BEFORE the varargs so "every trailing argument is a record file"
   # stays true.
   local id="$1" pf="$2" credf="$3" envf="$4" unit="$5" disclosed="$6"; shift 6
-  local live=() files=() pbacks=() f
+  local live=() files=() pbacks=() backends=() f
   # A route this command tried to close and could not prove closed answers the same
   # as a file it could not delete: rc 1. See the return at the bottom for why the two
   # cannot differ.
@@ -22729,6 +22954,7 @@ manage_forget_apply() { # manage_forget_apply <id> <pf> <credf> <envf> <unit> <d
           exposure_record_is_live || continue
           live+=("$REC_PORT"$'\t'"$REC_AVERB"$'\t'"$REC_PRIOR")
           files+=("$f")
+          backends+=("${REC_APROXY#http://127.0.0.1:}")
         done
         # Profile-derived routes get the same treatment and the same distrust: rebuilt
         # from the profile, re-graded against the read above (the record loop ran first
@@ -22747,6 +22973,7 @@ manage_forget_apply() { # manage_forget_apply <id> <pf> <credf> <envf> <unit> <d
             case " $disclosed " in *" $port "*) ;; *) continue ;; esac
             live+=("$port"$'\t'"$averb"$'\tEMPTY')
             pbacks+=("$bport")
+            backends+=("$bport")
             proved="$proved$port "
           done
           for port in $disclosed; do
@@ -22779,7 +23006,7 @@ manage_forget_apply() { # manage_forget_apply <id> <pf> <credf> <envf> <unit> <d
   if [ ${#live[@]} -gt 0 ]; then
     local i
     for (( i=${#live[@]}-1; i>=0; i-- )); do
-      undo_exposure_entry "${live[$i]}"
+      undo_exposure_entry "${live[$i]}" "${backends[$i]}"
     done
     ts_targets
     # Where the profile-derived entries start, derived from how many there ARE
@@ -23177,6 +23404,12 @@ explain_manage_show_code() {
 }
 # ----------------------------------------------------------------------- main --
 
+explain_checked_localhost() {
+  note "localhost can select IPv4 or IPv6. The tunnels here always forward to 127.0.0.1."
+  note "Only answer yes if the same gateway accepts requests there on the checked port."
+  note "No keeps the checked address for use on this computer."
+}
+
 prepare_setup_from_check() {
   local checked_kind="$1" checked_url="$GW_URL" checked_path="" parsed=""
   SETUP_FROM_CHECK=true
@@ -23224,26 +23457,33 @@ prepare_setup_from_check() {
     fi
   fi
 
+  # A LAN server may be a different machine. The tunnel commands and the
+  # authenticated 403 comparison both target 127.0.0.1 specifically. Even
+  # another loopback address can have a different listener on the same port.
+  GW_LOCAL_PORT=""
+  local use_tunnel=false
   case "$checked_url" in
-    http://*)
-      # A local check can continue into exposure without asking for the same
-      # port/token again. Keep a legitimate base-path prefix so the eventual
-      # HTTPS address still reaches the exact endpoint that passed.
-      parsed=$(CHECKED_URL="$checked_url" python3 -c '
+    http://127.0.0.1|http://127.0.0.1:*|http://127.0.0.1/*) use_tunnel=true ;;
+    http://[Ll]*)
+      if doctor_target_is_loopback; then
+        explain_checked_localhost
+        confirm "  Use 127.0.0.1 on this port with the same authentication?" explain_checked_localhost && use_tunnel=true
+      fi ;;
+  esac
+  if $use_tunnel; then
+    parsed=$(CHECKED_URL="$checked_url" python3 -c '
 import os
 from urllib.parse import urlsplit
 u = urlsplit(os.environ["CHECKED_URL"])
 print("%s\t%s" % (u.port or 80, u.path.rstrip("/")))' 2>/dev/null) \
-        || die "Could not reuse the checked local URL."
-      GW_LOCAL_PORT="${parsed%%$'\t'*}"
-      checked_path="${parsed#*$'\t'}"
-      GW_URL=""
-      ;;
-    *)
-      GW_LOCAL_PORT=""
-      GW_URL="$checked_url"
-      ;;
-  esac
+      || die "Could not reuse the checked local URL."
+    GW_LOCAL_PORT="${parsed%%$'\t'*}"
+    checked_path="${parsed#*$'\t'}"
+    GW_URL=""
+  elif [[ "$checked_url" == http://* ]] && doctor_target_is_loopback; then
+    warn "This address only reaches the gateway from this computer. For phone setup, check"
+    warn "the gateway's LAN address, or check http://127.0.0.1 on its port to set up a tunnel."
+  fi
 
   CHECKED_PATH_PREFIX="$checked_path"
   # The address as the operator TYPED it, kept for the copy-pasteable re-check line

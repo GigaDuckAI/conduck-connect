@@ -6,11 +6,8 @@ TS_STATE_KNOWN=true
 declare -a TS_PORTS=()        # "port<TAB>verb<TAB>proxy" lines from ts_targets
 declare -a TS_HOSTS=()        # unique lowercased tailnet hostnames serving on THIS machine (from ts_targets)
 declare -a TS_MAPS=()         # "host<TAB>port<TAB>verb<TAB>proxy" per mapping (host lowercased) — show-qr's host-qualified assert
-declare -a TS_HANDLERS=()     # "host<TAB>port<TAB>handler-count" per mapping. A close names a PORT and
-                              # nothing finer, so a port carrying more than one path handler cannot be
-                              # closed on one handler's behalf: `funnel --https=443 off` takes /admin
-                              # with it. TS_MAPS keeps only the LAST handler's proxy, so the count is
-                              # the only place that difference survives.
+declare -a TS_HANDLERS=()     # "host<TAB>port<TAB>handler-count" for the --forget explanation
+declare -a TS_SHARED_FUNNELS=() # "port<TAB>proxy" public paths to report without closing the port
 declare -a APPLIED=()         # "port<TAB>applied-verb<TAB>prior-state" snapshots for cleanup (gateway)
 declare -a FS_APPLIED=()      # same, but for the OPTIONAL file lane — rolled back on its own when the
                               # lane is dropped post-mutation, so a public Funnel is never orphaned
@@ -63,6 +60,10 @@ print_undo_hints() { # print_undo_hints <"port\tapplied-verb\tprior">…
     [ -n "$entry" ] || continue
     port="${entry%%$'\t'*}"; rest="${entry#*$'\t'}"
     averb="${rest%%$'\t'*}"; prior="${rest#*$'\t'}"
+    if [ "$(ts_target_for_port "$port")" = shared ]; then
+      warn "Port $port has other paths, names or Funnel settings. Review 'tailscale serve status' before removing any route."
+      continue
+    fi
     if [ "$averb" = "funnel" ]; then
       printf '    %stailscale funnel --https=%s off%s   # remove PUBLIC exposure\n' "$BOLD" "$port" "$RESET"
     fi
@@ -88,10 +89,25 @@ print_undo_hints() { # print_undo_hints <"port\tapplied-verb\tprior">…
 # Undo ONE record, by the rule above. Best-effort per command (`|| true`): the
 # CALLER proves the outcome from a status re-read, because a refused command and a
 # refused-but-already-correct state are indistinguishable from an exit code.
-undo_exposure_entry() { # undo_exposure_entry <"port\tapplied-verb\tprior">
-  local entry="$1" port rest averb prior pverb pproxy
+undo_exposure_entry() { # undo_exposure_entry <"port\tapplied-verb\tprior"> <backend-port>
+  local entry="$1" backend="$2" port rest averb prior pverb pproxy live
   port="${entry%%$'\t'*}"; rest="${entry#*$'\t'}"
   averb="${rest%%$'\t'*}"; prior="${rest#*$'\t'}"
+  # A failed verification may itself mean another path appeared on the
+  # port. Never undo somebody else's mapping as part of our rollback.
+  ts_targets
+  live=$(ts_target_for_port "$port")
+  if ! $TS_STATE_KNOWN || { [ -n "$live" ] && [ "$live" != "$averb"$'\t'"http://127.0.0.1:$backend" ]; }; then
+    warn "Could not confirm ownership of port $port. Leaving it unchanged."
+    return 0
+  fi
+  if [ -z "$live" ]; then
+    # ts_unmap can leave a private file route to restore on an empty port.
+    if [ "$prior" = "serve"$'\t'"http://127.0.0.1:$backend" ]; then
+      tailscale serve --bg --https="$port" "http://127.0.0.1:$backend" 2>/dev/null || true
+    fi
+    return 0
+  fi
   if [ "$averb" = "funnel" ]; then tailscale funnel --https="$port" off 2>/dev/null || true; fi
   if [ "$prior" = "EMPTY" ] || prior_is_public "$prior"; then
     # Both cases end with the port CLEARED: nothing was there before, or what was
@@ -101,6 +117,16 @@ undo_exposure_entry() { # undo_exposure_entry <"port\tapplied-verb\tprior">
     tailscale serve --https="$port" off 2>/dev/null || true
   else
     pverb="${prior%%$'\t'*}"; pproxy="${prior#*$'\t'}"
+    # A partial "funnel off" can leave public permission without a Web
+    # handler. Only restore Serve on a confirmed empty, private port.
+    ts_targets
+    live=$(ts_target_for_port "$port")
+    if ! $TS_STATE_KNOWN || [ -n "$live" ]; then
+      if ! $TS_STATE_KNOWN || [ "$live" != "$prior" ]; then
+        warn "Could not verify that port $port is free and private. Check 'tailscale funnel status' before restoring Serve."
+      fi
+      return 0
+    fi
     tailscale "$pverb" --bg --https="$port" "$pproxy" 2>/dev/null || true
   fi
 }
@@ -130,10 +156,12 @@ except Exception: pass'
 # plus one "HOST<TAB>hostname" line per unique serving host (→ TS_HOSTS) and one
 # "MAP<TAB>host<TAB>port<TAB>verb<TAB>proxy" line per mapping (→ TS_MAPS, for show-qr's
 # host-qualified assert — a matching port on a DIFFERENT hostname must not count).
-# TS_PORTS' line format is UNCHANGED — several consumers split it on tabs.
+# A Tailscale change addresses a whole PORT. Only a sole / handler on one
+# hostname can be ours. Mark everything else occupied ("shared") without
+# advertising any of its handlers as a match, regardless of iteration order.
 # FAIL CLOSED: on any parse/exec error TS_STATE_KNOWN=false (caller refuses to mutate).
 ts_targets() {
-  TS_PORTS=(); TS_HOSTS=(); TS_MAPS=(); TS_HANDLERS=(); TS_STATE_KNOWN=true
+  TS_PORTS=(); TS_HOSTS=(); TS_MAPS=(); TS_HANDLERS=(); TS_SHARED_FUNNELS=(); TS_STATE_KNOWN=true
   local raw; raw=$(tailscale serve status --json 2>/dev/null) || { TS_STATE_KNOWN=false; return 0; }
   [ -n "$raw" ] || return 0   # genuinely no targets is fine (empty, but known)
   local parsed
@@ -143,31 +171,57 @@ try:
     d=json.load(sys.stdin)
 except Exception:
     sys.exit(3)
-web=d.get("Web") or {}
-af=d.get("AllowFunnel") or {}
+web=d.get("Web",{})
+af=d.get("AllowFunnel",{})
+if web is None: web={}
+if af is None: af={}
+if not isinstance(web,dict) or not isinstance(af,dict):
+    sys.exit(3)
+# Removing a Web handler need not clear its public permission. Treat an
+# unmatched live flag as another occupied name with no reusable handler.
+for hostport, enabled in af.items():
+    if not isinstance(enabled,bool):
+        sys.exit(3)
+    if enabled:
+        web.setdefault(hostport,{})
 print("OK")
 # Emit each unique serving HOST (hostport minus the trailing :port, lowercased) BEFORE
 # the port lines so the caller can prove the profile URL names THIS machine.
 seen=set()
+counts={}
 for hostport in web.keys():
-    host=hostport.rsplit(":",1)[0].lower()
+    host, _, port=hostport.lower().rpartition(":")
+    if not host or any(c.isspace() for c in host) or not port.isdecimal() or str(int(port)) != port:
+        sys.exit(3)
+    counts[port]=counts.get(port,0)+1
     if host and host not in seen:
         seen.add(host)
         print(f"HOST\t{host}")
 for hostport,conf in web.items():
     host=hostport.rsplit(":",1)[0].lower()
     port=hostport.rsplit(":",1)[-1]
-    proxy=""
     handlers=(conf or {}).get("Handlers") or {}
-    for _,h in handlers.items():
-        proxy=(h or {}).get("Proxy","") or proxy
+    if not isinstance(handlers,dict):
+        sys.exit(3)
+    shared=counts[port]!=1 or len(handlers)!=1 or "/" not in handlers
+    proxy=(handlers.get("/") or {}).get("Proxy") or ""
+    if not isinstance(proxy,str) or any(c.isspace() for c in proxy):
+        sys.exit(3)
     verb="funnel" if af.get(hostport) else "serve"
+    if shared:
+        proxy="<shared>"
+        if verb=="funnel":
+            for h in handlers.values():
+                target=(h or {}).get("Proxy") or ""
+                prefix="http://127.0.0.1:"
+                if target.startswith(prefix) and target[len(prefix):].isdecimal():
+                    print(f"PUBLIC_PATH\t{port}\t{target}")
     print(f"MAP\t{host}\t{port}\t{verb}\t{proxy}")
     # Bound to a local first: a backslash inside an f-string expression is a
     # SyntaxError before Python 3.12, and this script supports older ones.
     hcount=len(handlers)
     print(f"HANDLERS\t{host}\t{port}\t{hcount}")
-    print(f"{port}\t{verb}\t{proxy}")
+    print(f"{port}\tshared" if shared else f"{port}\t{verb}\t{proxy}")
 ') || { TS_STATE_KNOWN=false; return 0; }
   # First line must be the OK sentinel, else treat as unknown.
   [ "${parsed%%$'\n'*}" = "OK" ] || { TS_STATE_KNOWN=false; return 0; }
@@ -176,6 +230,7 @@ for hostport,conf in web.items():
     if $first; then first=false; continue; fi   # skip OK
     [ -n "$line" ] || continue
     case "$line" in
+      PUBLIC_PATH$'\t'*) TS_SHARED_FUNNELS+=("${line#PUBLIC_PATH$'\t'}") ;;
       HANDLERS$'\t'*) TS_HANDLERS+=("${line#HANDLERS$'\t'}") ;;   # handler count → TS_HANDLERS (additive)
       HOST$'\t'*) TS_HOSTS+=("${line#HOST$'\t'}") ;;   # host line → TS_HOSTS (additive; port consumers unaffected)
       MAP$'\t'*)  TS_MAPS+=("${line#MAP$'\t'}") ;;     # mapping tuple → TS_MAPS (additive, show-qr only)
@@ -184,11 +239,21 @@ for hostport,conf in web.items():
   done <<< "$parsed"
 }
 
-ts_target_for_port() { # echoes "verb<TAB>proxy" for <port>, empty if free
+ts_target_for_port() { # "verb<TAB>proxy", "shared" for an ambiguous port, empty if free
   local p="$1" line
   for line in "${TS_PORTS[@]-}"; do
     [ "${line%%$'\t'*}" = "$p" ] && { printf '%s' "${line#*$'\t'}"; return 0; }
   done
+}
+
+# The operator may have paused at a prompt while another tool added a path
+# or replaced the mapping. A fresh read must still match the approved port.
+ts_port_unchanged() { # ts_port_unchanged <port> <expected-target>
+  ts_targets
+  if ! $TS_STATE_KNOWN || [ "$2" = shared ] || [ "$(ts_target_for_port "$1")" != "$2" ]; then
+    warn "Cannot confirm the original mapping on port $1. Leaving it unchanged. Check 'tailscale serve status'."
+    return 1
+  fi
 }
 
 # How many path handlers one host:port carries, "" when this mapping is unknown to
@@ -407,6 +472,7 @@ prune_exposure_records() { # prune_exposure_records [all]
     [ -f "$f" ] || continue
     read_exposure_record "$f" || continue
     exposure_record_is_live && continue
+    [ "$(ts_target_for_port "$REC_PORT")" = shared ] && continue
     rm -f "$f" 2>/dev/null || true
   done
 }
@@ -449,9 +515,14 @@ tailscale_expose() { # tailscale_expose <https-port> <local-port> <funnel:true/f
 
   # Already exactly what we want? No-op.
   local t verb_now proxy_now; t=$(ts_target_for_port "$httpsport")
+  if ! $TS_STATE_KNOWN || { [ -n "$t" ] && [ "${t#*$'\t'}" != "http://127.0.0.1:$localport" ]; }; then
+    warn "Cannot confirm this backend alone owns port $httpsport. Leaving it unchanged."
+    return 1
+  fi
   if [ -n "$t" ]; then
     verb_now="${t%%$'\t'*}"; proxy_now="${t#*$'\t'}"
     if [ "$proxy_now" = "http://127.0.0.1:$localport" ] && [ "$verb_now" = "$verb" ]; then
+      ts_port_unchanged "$httpsport" "$t" || return 1
       ok "Already exposed: https port $httpsport → 127.0.0.1:$localport ($verb). Reusing."
       # Reuse changes nothing, so there is nothing new to record — but an earlier
       # interrupted run may be the reason this mapping exists, and this run now
@@ -475,21 +546,37 @@ tailscale_expose() { # tailscale_expose <https-port> <local-port> <funnel:true/f
   fi
   mutate_guard "expose port $httpsport via tailscale $verb" || return 1
   if confirm "  Run '$cmd' now?" "exposure.tailscale.apply"; then
+    ts_port_unchanged "$httpsport" "$t" || return 1
     # Snapshot only once the user has AGREED — a declined confirm must leave no
     # rollback record for a port we never touched. Memory AND disk, both BEFORE
     # the first mutating command below (the demote already changes the port), so
     # the record exists even if this process never reaches another line.
     snapshot_port "$httpsport" "$verb" "$role"
     persist_exposure_record "$httpsport" "$verb" "http://127.0.0.1:$localport" "$role"
-    if $demote; then tailscale funnel --https="$httpsport" off 2>/dev/null || true; fi
+    if $demote; then
+      # Never offer the two commands as an unconditional sequence: a
+      # refused or partial "off" could leave the new Serve route public.
+      tailscale funnel --https="$httpsport" off 2>/dev/null || true
+      ts_targets
+      local remaining; remaining=$(ts_target_for_port "$httpsport")
+      if $TS_STATE_KNOWN && [ "$remaining" = "$t" ]; then
+        ts_priv_retry "Turning off the public Funnel may require operator or root rights." "$demote_cmd" || return 1
+        ts_targets
+        remaining=$(ts_target_for_port "$httpsport")
+      fi
+      if $TS_STATE_KNOWN && [ "$remaining" = "serve"$'\t'"http://127.0.0.1:$localport" ]; then
+        ok "Confirmed: port $httpsport now serves 127.0.0.1:$localport privately."
+        return 0
+      fi
+      if ! $TS_STATE_KNOWN || [ -n "$remaining" ]; then
+        warn "Could not confirm public access is off on port $httpsport. Check 'tailscale funnel status' before continuing."
+        return 1
+      fi
+    fi
     $cmd || {
       warn "Tailscale refused that — often missing operator or root rights, or Funnel/HTTPS not yet enabled for your tailnet (if so, Tailscale prints instructions above)."
       local retry_rc=0
-      if $demote; then
-        ts_priv_retry "Tailscale serve/funnel often needs operator or root rights." "$demote_cmd" "$cmd" || retry_rc=$?
-      else
-        ts_priv_retry "Tailscale serve/funnel often needs operator or root rights." "$cmd" || retry_rc=$?
-      fi
+      ts_priv_retry "Tailscale serve/funnel often needs operator or root rights." "$cmd" || retry_rc=$?
       # 1 = the user declined the retry, so stop. 2 = a root shell had no retry to
       # decline; fall through to the confirm below, which is the only thing that
       # can tell a refused command from a refused-but-already-correct state.
@@ -528,9 +615,10 @@ cleanup_exposures() {
   if ! $REUSE_ONLY && confirm "  Run these cleanup commands now?" "exposure.rollback.failed_run"; then
     # Reverse order: the LAST mapping applied is undone first, so when two records
     # touch one port the earliest-recorded prior state is the one that survives.
-    local i
+    local i backend
     for (( i=${#all[@]}-1; i>=0; i-- )); do
-      undo_exposure_entry "${all[$i]}"
+      if [ "$i" -lt "${#APPLIED[@]}" ]; then backend="$GW_LOCAL_PORT"; else backend="$FS_LOCAL_PORT"; fi
+      undo_exposure_entry "${all[$i]}" "$backend"
     done
     ok "Cleanup attempted — verify with 'tailscale serve status' and 'tailscale funnel status'."
   fi
@@ -556,6 +644,7 @@ ts_unmap() { # ts_unmap <port> <verb>
     return 0
   fi
   mutate_guard "remove the old $verb mapping on port $port" || return 1
+  ts_port_unchanged "$port" "$verb"$'\t'"http://127.0.0.1:$FS_LOCAL_PORT" || return 1
   # In-memory only, deliberately: this REMOVES an exposure, so there is nothing
   # live for a later run to find and close. The disk record exists to catch an
   # exposure we OPENED and never reported; a record here would only offer to
@@ -587,7 +676,7 @@ rollback_fs_exposures() {
   if $DRY_RUN; then FS_APPLIED=(); return 0; fi
   local entry port rest prior
   for entry in "${FS_APPLIED[@]}"; do
-    undo_exposure_entry "$entry"
+    undo_exposure_entry "$entry" "$FS_LOCAL_PORT"
   done
   # FAIL CLOSED: claim success only when a status re-parse PROVES each port reached
   # the state undo_target_for_entry names. Otherwise keep the record (the EXIT
@@ -687,6 +776,11 @@ sweep_stale_public_funnels() { # sweep_stale_public_funnels <local-port> <keep-p
   local localport="$1" keep="$2" host="$3"
   $TS_STATE_KNOWN || return 0     # unknown state: pick_public_port already died; nothing to assert
   local rline rport rrest rverb rproxy off_cmd
+  for rline in ${TS_SHARED_FUNNELS[@]+"${TS_SHARED_FUNNELS[@]}"}; do
+    [ "${rline#*$'\t'}" = "http://127.0.0.1:$localport" ] || continue
+    warn "This backend is also PUBLIC on shared port ${rline%%$'\t'*}. Leaving it live to protect other routes."
+    warn "Review the paths in 'tailscale funnel status' to remove that public route."
+  done
   for rline in ${TS_PORTS[@]+"${TS_PORTS[@]}"}; do
     rport="${rline%%$'\t'*}"; rrest="${rline#*$'\t'}"
     rverb="${rrest%%$'\t'*}"; rproxy="${rrest#*$'\t'}"
@@ -709,6 +803,7 @@ sweep_stale_public_funnels() { # sweep_stale_public_funnels <local-port> <keep-p
       continue
     fi
     # Reserve it so the file lane can't allocate the port we're clearing.
+    ts_port_unchanged "$rport" "$rrest" || continue
     RESERVED_PORTS="$RESERVED_PORTS$rport "
     if ! { tailscale funnel --https="$rport" off \
            && tailscale serve --https="$rport" off; }; then
@@ -780,6 +875,11 @@ reconcile_orphaned_exposures() {
       fi
       continue
     fi
+    if [ "$(ts_target_for_port "$REC_PORT")" = shared ]; then
+      warn "Port $REC_PORT from an earlier run is now shared. Keeping the record and leaving all routes in place."
+      warn "Check 'tailscale funnel status' for any public exposure."
+      continue
+    fi
     if ! exposure_record_is_live; then rm -f "$f" 2>/dev/null || true; continue; fi
     live+=("$REC_PORT"$'\t'"$REC_AVERB"$'\t'"$REC_PRIOR")
     files+=("$f")
@@ -833,7 +933,7 @@ reconcile_orphaned_exposures() {
     return 0
   fi
   for (( i=${#live[@]}-1; i>=0; i-- )); do
-    undo_exposure_entry "${live[$i]}"
+    undo_exposure_entry "${live[$i]}" "${backends[$i]}"
   done
   # FAIL CLOSED, per record: prove the outcome from a status re-read, retire only
   # what is proven, and name what is left rather than claiming a clean sweep.

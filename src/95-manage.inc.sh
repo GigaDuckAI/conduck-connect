@@ -1429,6 +1429,14 @@ manage_forget_grade_route() { # <id> <url> <lport> <verb> <label> <role> <claime
     [ "$p" = "$cand_port" ] || continue
     nrows=$((nrows+1)); mhost="$h"; mverb="$v"; mproxy="$x"
   done
+  # A shared port deliberately hides its individual proxies from matching.
+  # Still disclose a moved public route even if the saved port is now empty.
+  for line in ${TS_SHARED_FUNNELS[@]+"${TS_SHARED_FUNNELS[@]}"}; do
+    if [ -n "$lport" ] && [ "${line#*$'\t'}" = "$cand_proxy" ] && [ "${line%%$'\t'*}" != "$cand_port" ]; then
+      FGT_REPORT+=("$label"$'\t'"$safe_url"$'\t'"127.0.0.1:$lport is also PUBLIC on shared port ${line%%$'\t'*}. Review its paths in 'tailscale funnel status'")
+      break
+    fi
+  done
   # THE silence rule. Nothing live sits on this setup's saved port and nothing live
   # forwards to its backend, so there is nothing open and nothing to warn about.
   if [ "$nrows" -eq 0 ] && ! $proxy_seen; then return 0; fi
@@ -1458,8 +1466,8 @@ manage_forget_grade_route() { # <id> <url> <lport> <verb> <label> <role> <claime
   fi
   # Condition 4. A route this script created always carries exactly one handler, so
   # refusing a multi-handler port never costs a true close.
-  if [ "$(ts_handler_count "$cand_host" "$cand_port")" != "1" ]; then
-    FGT_REPORT+=("$label"$'\t'"$safe_url"$'\t'"that address serves more than one path on this machine, and closing the port would take the others with it")
+  if [ "$mproxy" = "<shared>" ] || [ "$(ts_handler_count "$cand_host" "$cand_port")" != "1" ]; then
+    FGT_REPORT+=("$label"$'\t'"$safe_url"$'\t'"this port lacks a dedicated root route. Check the paths and public Funnel settings before closing anything")
     return 0
   fi
   # Condition 5. Same port, different destination — or the same destination reached
@@ -1701,6 +1709,11 @@ manage_forget() { # manage_forget <id>
             read_exposure_record "$f" || { unreadable+=("$f"); continue; }
             if [ "$REC_GWID" = "unknown" ]; then unattributed=$((unattributed+1)); continue; fi
             [ "$REC_GWID" = "$id" ] || continue
+            if [ "$(ts_target_for_port "$REC_PORT")" = shared ]; then
+              warn "Port $REC_PORT from a recorded exposure is now shared. Its routes and record will be left alone."
+              warn "Check 'tailscale funnel status' for any public exposure."
+              continue
+            fi
             exposure_record_is_live || continue
             live+=("$REC_PORT"$'\t'"$REC_AVERB"$'\t'"$REC_PRIOR")
             files+=("$f")
@@ -1966,7 +1979,7 @@ manage_forget_apply() { # manage_forget_apply <id> <pf> <credf> <envf> <unit> <d
   # `disclosed` sits BEFORE the varargs so "every trailing argument is a record file"
   # stays true.
   local id="$1" pf="$2" credf="$3" envf="$4" unit="$5" disclosed="$6"; shift 6
-  local live=() files=() pbacks=() f
+  local live=() files=() pbacks=() backends=() f
   # A route this command tried to close and could not prove closed answers the same
   # as a file it could not delete: rc 1. See the return at the bottom for why the two
   # cannot differ.
@@ -1990,6 +2003,7 @@ manage_forget_apply() { # manage_forget_apply <id> <pf> <credf> <envf> <unit> <d
           exposure_record_is_live || continue
           live+=("$REC_PORT"$'\t'"$REC_AVERB"$'\t'"$REC_PRIOR")
           files+=("$f")
+          backends+=("${REC_APROXY#http://127.0.0.1:}")
         done
         # Profile-derived routes get the same treatment and the same distrust: rebuilt
         # from the profile, re-graded against the read above (the record loop ran first
@@ -2008,6 +2022,7 @@ manage_forget_apply() { # manage_forget_apply <id> <pf> <credf> <envf> <unit> <d
             case " $disclosed " in *" $port "*) ;; *) continue ;; esac
             live+=("$port"$'\t'"$averb"$'\tEMPTY')
             pbacks+=("$bport")
+            backends+=("$bport")
             proved="$proved$port "
           done
           for port in $disclosed; do
@@ -2040,7 +2055,7 @@ manage_forget_apply() { # manage_forget_apply <id> <pf> <credf> <envf> <unit> <d
   if [ ${#live[@]} -gt 0 ]; then
     local i
     for (( i=${#live[@]}-1; i>=0; i-- )); do
-      undo_exposure_entry "${live[$i]}"
+      undo_exposure_entry "${live[$i]}" "${backends[$i]}"
     done
     ts_targets
     # Where the profile-derived entries start, derived from how many there ARE
